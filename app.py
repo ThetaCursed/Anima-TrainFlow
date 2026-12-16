@@ -268,43 +268,117 @@ def create_sample_prompts(project_name, trigger_word, pos_prompt, neg_prompt, wi
     with open(prompt_path, "w", encoding="utf-8") as f: f.write(prompt_str)
     return str(prompt_path)
 
+def _link_or_copy(src, dst):
+    try:
+        if dst.exists():
+            dst.unlink()
+        os.link(src, dst)
+    except Exception:
+        shutil.copy2(src, dst)
+
+
 def create_dataset_toml(project_name, dataset_path, trigger_word, base_res, max_bucket, out_dir, max_steps, batch_size, grad_acc):
+    """Build the dataset TOML, with optional per-image weights.
+
+    Images whose filename starts with w2_..w5_ (e.g. w3_img01.png with
+    w3_img01.txt) are trained that many times as often
+    as unmarked images, via separate subsets with scaled num_repeats.
+    Marked images are staged into weighted_dataset/wN folders under the
+    project output dir as hardlinks (copies if hardlinking fails), so the
+    original dataset folder is untouched. Returns (config_path, log_line).
+    """
     config_path = out_dir / f"{project_name}_dataset.toml"
     prefix = f"{trigger_word.strip()}, " if trigger_word.strip() else None
 
     path = Path(dataset_path)
     valid_exts = {'.png', '.jpg', '.jpeg', '.webp', '.bmp'}
-    num_images = len([f for f in path.glob('*') if f.is_file() and f.suffix.lower() in valid_exts])
+    images = sorted(f for f in path.glob('*') if f.is_file() and f.suffix.lower() in valid_exts)
 
-    if num_images == 0: num_images = 1
+    groups = {}
+    auto_images = []
+    for img in images:
+        if img.stem.startswith("wA_"):
+            auto_images.append(img)
+            continue
+        m = re.search(r"^w([2-5])_", img.stem)
+        weight = int(m.group(1)) if m else 1
+        groups.setdefault(weight, []).append(img)
 
+    auto_log = None
+    if auto_images:
+        # wA_ images get a weight that makes them ~8% of total training
+        # exposure: w = p * other_weighted / ((1 - p) * M), clamped 1..10.
+        try:
+            target = float(os.environ.get("ANIMA_WEIGHT_TARGET_PCT", "8")) / 100.0
+        except ValueError:
+            target = 0.08
+        target = min(max(target, 0.01), 0.5)
+        other_weighted = sum(w * len(imgs) for w, imgs in groups.items())
+        raw = target * other_weighted / ((1 - target) * len(auto_images)) if other_weighted else 1
+        auto_weight = max(1, min(10, round(raw)))
+        groups.setdefault(auto_weight, []).extend(auto_images)
+        share = auto_weight * len(auto_images) / (other_weighted + auto_weight * len(auto_images)) * 100
+        auto_log = f"wA_ x{len(auto_images)} -> weight {auto_weight} (~{share:.1f}% of training)"
+
+    weighted_count = sum(w * len(imgs) for w, imgs in groups.items()) or 1
     effective_batch = int(batch_size) * int(grad_acc)
-    calculated_repeats = (int(max_steps) * effective_batch) / num_images
-    final_repeats = max(1, math.ceil(calculated_repeats))
+    base_repeats = max(1, math.ceil((int(max_steps) * effective_batch) / weighted_count))
+
+    def subset(image_dir, repeats):
+        return {
+            "image_dir": Path(image_dir).resolve().as_posix(),
+            "caption_extension": ".txt",
+            "num_repeats": repeats,
+            "caption_prefix": prefix,
+            "keep_tokens": 1,
+            "caption_dropout_rate": 0.05,
+        }
+
+    log_line = None
+    if len(groups) == 1 and 1 in groups:
+        subsets = [subset(dataset_path, base_repeats)]
+        if auto_log:
+            log_line = f"⚖️ {auto_log} (already at target share, no boost needed)"
+    else:
+        staging_root = out_dir.parent / "weighted_dataset"
+        subsets = []
+        for weight in sorted(groups):
+            stage_dir = staging_root / f"w{weight}"
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            wanted = set()
+            for img in groups[weight]:
+                for src in [img, img.with_suffix(".txt"),
+                            img.with_name(img.stem + "_anima.npz"),
+                            img.with_name(img.stem + "_anima_te.npz")]:
+                    if src.is_file():
+                        _link_or_copy(src, stage_dir / src.name)
+                        wanted.add(src.name)
+            for stale in stage_dir.iterdir():
+                if stale.is_file() and stale.name not in wanted:
+                    stale.unlink()
+            subsets.append(subset(stage_dir, base_repeats * weight))
+        summary = ", ".join(f"w{w}: {len(groups[w])} images" for w in sorted(groups))
+        log_line = f"⚖️ Weighted dataset ({summary}); repeats scale with weight, total steps unchanged"
+        if auto_log:
+            log_line += f" | {auto_log}"
 
     dataset_config = {
         "general": {
-            "enable_bucket": True, 
-            "min_bucket_reso": 256, 
-            "max_bucket_reso": max_bucket, 
-            "bucket_reso_steps": 64, 
+            "enable_bucket": True,
+            "min_bucket_reso": 256,
+            "max_bucket_reso": max_bucket,
+            "bucket_reso_steps": 64,
             "bucket_no_upscale": True
         },
         "datasets": [{
-            "resolution": base_res, 
-            "subsets": [{
-                "image_dir": Path(dataset_path).resolve().as_posix(), 
-                "caption_extension": ".txt", 
-                "num_repeats": final_repeats,
-                "caption_prefix": prefix, 
-                "keep_tokens": 1, 
-                "caption_dropout_rate": 0.05
-            }]
+            "resolution": base_res,
+            "subsets": subsets
         }]
     }
-    with open(config_path, "w", encoding="utf-8") as f: 
+    with open(config_path, "w", encoding="utf-8") as f:
         toml.dump(dataset_config, f)
-    return str(config_path)
+    return str(config_path), log_line
+
 
 def create_training_toml(project_name, config_save_dir, actual_output_dir, rank, lr, optimizer, max_steps, save_steps, sample_steps, models, prompt_path, train_seed, batch_size, grad_acc):
     config_path = config_save_dir / f"{project_name}_training.toml"
@@ -1091,7 +1165,9 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
 
     models = {"dit_path": dit_p, "qwen_path": qwen_p, "vae_path": vae_p}
     prompt_path = create_sample_prompts(project_name, trigger_word, pos, neg, w, h, s_steps_gen, s_cfg, s_seed, project_configs_dir)
-    dataset_toml = create_dataset_toml(project_name, dataset_path, trigger_word, base_res, max_bucket, project_configs_dir, t_steps, batch_size, grad_acc)
+    dataset_toml, weight_log = create_dataset_toml(project_name, dataset_path, trigger_word, base_res, max_bucket, project_configs_dir, t_steps, batch_size, grad_acc)
+    if weight_log:
+        log_lines.append(weight_log)
     training_toml = create_training_toml(project_name, project_configs_dir, project_out_dir, rank, lr, optimizer, t_steps, save_steps, sample_steps, models, prompt_path, train_seed, batch_size, grad_acc)
 
     cmd = [
