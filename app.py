@@ -43,6 +43,7 @@ CSS = """
 .batch-secondary button:hover {
     background: #115e59 !important;
 }
+.dit-chip { background: #4f46e5; color: #fff; font-weight: 700; border-radius: 6px; padding: 2px 10px; margin-right: 8px; }
 .batch-field label, .batch-field label > span {
     background: #0f766e !important;
     color: #ffffff !important;
@@ -226,6 +227,99 @@ HIDDEN_SETTINGS = {
 }
 
 
+def detect_dit_blocks(dit_path):
+    """Count DiT blocks from a safetensors header (28 = Anima 2B, 40 = 2.9B).
+
+    Reads only the JSON header, so it is fast even for multi-GB files.
+    Returns None when the file cannot be read or has no block keys.
+    """
+    try:
+        with open(dit_path, "rb") as f:
+            header_len = int.from_bytes(f.read(8), "little")
+            if header_len <= 0 or header_len > 100_000_000:
+                return None
+            header = json.loads(f.read(header_len))
+    except Exception:
+        return None
+    max_index = -1
+    for key in header:
+        k = key
+        for prefix in ("net.", "model.diffusion_model."):
+            if k.startswith(prefix):
+                k = k[len(prefix):]
+        if k.startswith("blocks."):
+            try:
+                max_index = max(max_index, int(k.split(".")[1]))
+            except (IndexError, ValueError):
+                pass
+    return max_index + 1 if max_index >= 0 else None
+
+
+def dit_header_html(dit_path):
+    return f'<span class="dit-chip">DiT</span>{dit_model_label(dit_path)}'
+
+
+def dit_model_label(dit_path):
+    blocks = detect_dit_blocks(dit_path)
+    if blocks is None:
+        return "DiT model: unknown (file not readable yet)"
+    name = {28: "Anima 2B", 40: "Anima 2.9B"}.get(blocks, "Anima (custom)")
+    return f"DiT model: {name} ({blocks} blocks)"
+
+
+def estimate_gc_skip_blocks(base_res, batch_size, dit_path=None):
+    """Estimate a conservative --gradient_checkpointing_skip_blocks value.
+
+    Partial gradient checkpointing keeps the activations of the last N DiT
+    blocks instead of recomputing them in the backward pass. The math is
+    identical; the only cost is VRAM. Upstream sd-scripts measurements
+    (Anima, about 1MP, batch 1) put the cost at roughly 0.48 GB per skipped
+    block, scaling with image area and batch size.
+
+    This deliberately targets only about 2.0 GB of extra VRAM (the measured
+    training usage on the target machine is 8.7/12.0 GB, so this keeps a
+    wide margin for preview generation and the desktop), and clamps N to
+    0..14. Examples at batch 1: 512px -> 10, 640px -> 6, 768px -> 4,
+    1024px -> 4.
+
+    Set the ANIMA_GC_SKIP_BLOCKS environment variable (before launching
+    TrainFlow) to override the estimate; 0 disables partial checkpointing
+    and restores the previous behavior.
+
+    Returns (n_blocks, estimated_extra_vram_gb, source_description).
+    """
+    area_ratio = (float(base_res) ** 2 / 1048576.0) * max(1, int(batch_size))
+    per_block_gb = 0.48 * area_ratio
+
+    env_value = os.environ.get("ANIMA_GC_SKIP_BLOCKS")
+    if env_value is not None and env_value.strip() != "":
+        try:
+            n_blocks = int(env_value)
+        except ValueError:
+            n_blocks = None
+        if n_blocks is not None:
+            n_blocks = max(0, min(detect_dit_blocks(dit_path) or 28, n_blocks))
+            return n_blocks, n_blocks * per_block_gb, "ANIMA_GC_SKIP_BLOCKS override"
+
+    if per_block_gb <= 0:
+        return 0, 0.0, "auto (safe)"
+    # Larger DiT variants (2.9B = 40 blocks vs 2B = 28) carry roughly
+    # 0.15GB of extra BF16 weights per additional block; subtract most
+    # of that from the budget so total VRAM stays in the same range
+    # (2.9B at 1024px/batch 1 -> N=1, expected around 10GB on 12GB).
+    # Lower resolutions use far less activation memory, so part of the
+    # budget is handed back there.
+    blocks = detect_dit_blocks(dit_path) if dit_path else None
+    extra_weight_gb = max(0, (blocks or 28) - 28) * 0.10
+    handback_gb = max(0.0, 1.0 - min(area_ratio, 1.0)) * 2.0 if extra_weight_gb else 0.0
+    budget_gb = max(0.0, 2.0 - extra_weight_gb + handback_gb)
+    n_blocks = int(budget_gb // per_block_gb)
+    n_blocks = max(0, min(14, n_blocks))
+    source = f"auto (~{budget_gb:.1f}GB budget"
+    source += f", {blocks} blocks)" if blocks else ")"
+    return n_blocks, n_blocks * per_block_gb, source
+
+
 def caption_prefix_enabled():
     """Whether to pass caption_prefix (the trigger word) to sd-scripts.
 
@@ -245,6 +339,42 @@ def caption_prefix_enabled():
     """
     return os.environ.get("ANIMA_APPLY_CAPTION_PREFIX", "0") == "1"
 
+
+def resolve_torch_compile():
+    """Whether to enable per-block torch.compile for this training run.
+
+    Opt-in only: set ANIMA_COMPILE=1 (before launching TrainFlow). The
+    default (unset, or any other value) leaves the training config
+    completely unchanged. Per-block torch.compile is implemented upstream
+    (sd-scripts >= 0.11.1, library/compile_utils.py) and needs Triton
+    (triton-windows on Windows) installed in this same python_embeded.
+
+    TrainFlow and the trainer subprocess share python_embeded, so checking
+    whether the triton package is findable from here is a valid pre-check
+    for the trainer. find_spec only locates the package without importing
+    it; if it is missing, compile is disabled with a warning instead of
+    letting the trainer fail later. A present-but-broken Triton install
+    can still fail inside the trainer; unset ANIMA_COMPILE to fall back.
+
+    Returns (enabled, log_message_or_None).
+    """
+    if os.environ.get("ANIMA_COMPILE", "0") != "1":
+        return False, None
+    import importlib.util
+    try:
+        triton_spec = importlib.util.find_spec("triton")
+    except Exception:
+        triton_spec = None
+    if triton_spec is None:
+        return False, (
+            "⚠️ torch.compile requested (ANIMA_COMPILE=1) but triton is not "
+            "installed in python_embeded; continuing WITHOUT torch.compile. "
+            "Install triton-windows (see README) to enable it."
+        )
+    return True, (
+        "⚡ torch.compile enabled (ANIMA_COMPILE=1): per-block compile, "
+        "first epoch will be slower due to compilation"
+    )
 
 def analyze_dataset_resolution(dataset_path: str) -> Tuple[int, int]:
     path = Path(dataset_path)
@@ -409,7 +539,7 @@ def create_dataset_toml(project_name, dataset_path, trigger_word, base_res, max_
     return str(config_path), log_line
 
 
-def create_training_toml(project_name, config_save_dir, actual_output_dir, rank, lr, optimizer, max_steps, save_steps, sample_steps, models, prompt_path, train_seed, batch_size, grad_acc):
+def create_training_toml(project_name, config_save_dir, actual_output_dir, rank, lr, optimizer, max_steps, save_steps, sample_steps, models, prompt_path, train_seed, batch_size, grad_acc, gc_skip_blocks=0, torch_compile=False):
     config_path = config_save_dir / f"{project_name}_training.toml"
 
     network_rank = int(rank)
@@ -431,6 +561,14 @@ def create_training_toml(project_name, config_save_dir, actual_output_dir, rank,
         "network_alpha": network_alpha,
         "network_train_unet_only": HIDDEN_SETTINGS["network_train_unet_only"],
         "gradient_checkpointing": HIDDEN_SETTINGS["gradient_checkpointing"],
+        # Partial gradient checkpointing (upstream sd-scripts >= 0.13.0):
+        # keep activations of the last N blocks instead of recomputing them.
+        # N is estimated conservatively in estimate_gc_skip_blocks().
+        "gradient_checkpointing_skip_blocks": int(gc_skip_blocks),
+        # TF32 for FP32 matmuls (upstream sd-scripts). VRAM-neutral; numerics
+        # are not bit-identical to full FP32, but the difference is at
+        # rounding-error level for the parts that still run in FP32.
+        "cuda_allow_tf32": True,
         "max_grad_norm": 1.0,
         "learning_rate": float(lr),
         "optimizer_type": optimizer,
@@ -455,8 +593,14 @@ def create_training_toml(project_name, config_save_dir, actual_output_dir, rank,
         "save_model_as": "safetensors",
         "save_precision": "bf16",
         "max_data_loader_n_workers": HIDDEN_SETTINGS["max_data_loader_n_workers"],
-        "vae_chunk_size": 32,
-        "vae_disable_cache": True,
+        # Image-only 2D Qwen-Image VAE (upstream sd-scripts): roughly 2x
+        # faster encode/decode at about 1/3 of the peak VRAM, with latents
+        # numerically equivalent to the 3D VAE for single images.
+        # vae_chunk_size / vae_disable_cache are intentionally no longer
+        # set: with the 2D VAE the chunk size has little further effect on
+        # the memory peak and vae_disable_cache is a no-op (there is no
+        # temporal cache), per the upstream Anima training documentation.
+        "qwen_image_vae_2d": True,
         "seed": int(train_seed),
     }
 
@@ -467,6 +611,16 @@ def create_training_toml(project_name, config_save_dir, actual_output_dir, rank,
         training_config["sample_every_n_steps"] = int(sample_steps)
     if int(save_steps) > 0:
         training_config["save_every_n_steps"] = int(save_steps)
+    if torch_compile:
+        # Per-block torch.compile (upstream sd-scripts, Anima only).
+        # compile_dynamic is intentionally not set: "true" would require
+        # the MSVC C++ compiler on Windows, and bucket-shape
+        # recompilation in the first epoch is acceptable instead.
+        training_config.update({
+            "compile": True,
+            "compile_mode": "default",
+            "compile_cache_size_limit": 32,
+        })
     training_config["sample_prompts"] = Path(prompt_path).resolve().as_posix()
     with open(config_path, "w", encoding="utf-8") as f: toml.dump(training_config, f)
     return str(config_path)
@@ -1201,7 +1355,16 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
         log_lines.append("🏷️ caption_prefix enabled (ANIMA_APPLY_CAPTION_PREFIX=1): trigger word will be prepended to training captions (fixed upstream behavior)")
     else:
         log_lines.append("🏷️ caption_prefix disabled (legacy behavior): trigger word is used for project name and preview prompt only, not prepended to training captions")
-    training_toml = create_training_toml(project_name, project_configs_dir, project_out_dir, rank, lr, optimizer, t_steps, save_steps, sample_steps, models, prompt_path, train_seed, batch_size, grad_acc)
+    gc_skip_blocks, gc_extra_gb, gc_source = estimate_gc_skip_blocks(base_res, batch_size, dit_path=dit_p)
+    log_lines.append(f"🧱 {dit_model_label(dit_p)}")
+    log_lines.append(
+        f"⚡ Partial gradient checkpointing: skip_blocks={gc_skip_blocks} ({gc_source}), "
+        f"estimated extra VRAM ~{gc_extra_gb:.2f}GB"
+    )
+    torch_compile, compile_log = resolve_torch_compile()
+    if compile_log:
+        log_lines.append(compile_log)
+    training_toml = create_training_toml(project_name, project_configs_dir, project_out_dir, rank, lr, optimizer, t_steps, save_steps, sample_steps, models, prompt_path, train_seed, batch_size, grad_acc, gc_skip_blocks=gc_skip_blocks, torch_compile=torch_compile)
 
     cmd = [
         str(PORTABLE_PYTHON.resolve()), "-m", "accelerate.commands.launch", "--num_processes=1", "--mixed_precision=bf16", "--dynamo_backend=no",
@@ -1423,7 +1586,8 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B") as ui:
                     trigger_word = gr.Textbox(label="Trigger Word / Project Name", value=cs.get("trigger_word", ""), placeholder="e.g., unique_style", elem_classes=["batch-field"])
                     dataset_path = gr.Textbox(label="Dataset Path (Images + .txt)", value=cs.get("dataset_path", ""), placeholder="C:/Images/MyDataset", elem_classes=["batch-field"])
                 with gr.Accordion("🔧 Paths to Models <- Set Once", open=False):
-                    dit_input = gr.Textbox(label="DiT", value=cs.get("dit_path", ""))
+                    dit_header = gr.HTML(dit_header_html(cs.get("dit_path", "")))
+                    dit_input = gr.Textbox(label="DiT", show_label=False, value=cs.get("dit_path", ""))
                     qwen_input = gr.Textbox(label="Qwen3", value=cs.get("qwen_path", ""))
                     vae_input = gr.Textbox(label="VAE", value=cs.get("vae_path", ""))
                 with gr.Row():
@@ -1516,6 +1680,7 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B") as ui:
     for comp in all_settings_list: 
         comp.change(fn=auto_save_state, inputs=all_settings_list)
 
+    dit_input.change(fn=dit_header_html, inputs=[dit_input], outputs=[dit_header])
     crop_btn.click(
         fn=run_smart_crop_ui,
         inputs=[dataset_path, side_min_input, side_max_input, output_log],

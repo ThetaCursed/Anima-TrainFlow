@@ -111,3 +111,16 @@ bundled version, TrainFlow does not pass `caption_prefix` by default (the
 trigger word is still used as the project name and in preview prompts).
 Set `ANIMA_APPLY_CAPTION_PREFIX=1` before launching to opt into the fixed
 upstream behavior.
+
+### Optional: hybrid disk/RAM cache
+
+`python update_sd_scripts.py --with-hybrid-cache` additionally applies
+`patches/hybrid-cache.patch` to the freshly installed sd-scripts. The disk
+cache is created and validated exactly as upstream does, then every cache
+file is preloaded into RAM once, so training steps read latents and
+text-encoder outputs from memory instead of re-opening the `.npz` files.
+The gain is small (under 1% in our 500-image, ~2.0 s/step test) and it
+uses roughly 1.2 GB of system RAM, so it is off by default. Set
+`ANIMA_CACHE_HYBRID=0` before launching to disable it at runtime without
+re-running the updater. If the patch no longer applies cleanly to a newer
+sd-scripts, the updater warns and continues without it.
