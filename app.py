@@ -43,6 +43,7 @@ CSS = """
 .batch-secondary button:hover {
     background: #115e59 !important;
 }
+.ema-group { border: 1px solid #312e81; border-radius: 8px; padding: 4px 8px; }
 .dit-chip { background: #4f46e5; color: #fff; font-weight: 700; border-radius: 6px; padding: 2px 10px; margin-right: 8px; }
 .batch-field label, .batch-field label > span {
     background: #0f766e !important;
@@ -173,6 +174,9 @@ DEFAULT_SETTINGS = {
     "train_seed": 42,
     "train_batch_size": 1,
     "gradient_accumulation_steps": 1,
+    "ema_enabled": True,
+    "ema_sigma_rel": 0.2,
+    "manual_save_steps": 300,
     "side_min": 512,
     "side_max": 768,
     "tagger_gen_thresh": 0.35,
@@ -184,7 +188,13 @@ def load_settings():
     if SETTINGS_FILE.exists():
         try:
             with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-                settings.update(json.load(f))
+                data = json.load(f)
+            settings.update(data)
+            if "manual_save_steps" not in data:
+                # Settings saved before the Post-Hoc EMA UI: the old
+                # save_steps value is the user's manual interval.
+                settings["manual_save_steps"] = data.get(
+                    "save_steps", settings["save_steps"])
         except Exception:
             pass
     return settings
@@ -447,7 +457,6 @@ def create_dataset_toml(project_name, dataset_path, trigger_word, base_res, max_
         prefix = f"{trigger_word.strip()}, "
     else:
         prefix = None
-
 
     path = Path(dataset_path)
     valid_exts = {'.png', '.jpg', '.jpeg', '.webp', '.bmp'}
@@ -1238,7 +1247,68 @@ def _shutdown_training_session():
 # TRAINING FUNCTIONS
 # ==========================================
 
-def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, optimizer, t_steps, save_steps, sample_steps, pos, neg, w, h, s_steps_gen, s_cfg, s_seed, train_seed, batch_size, grad_acc):
+def auto_ema_save_steps(total_steps):
+    """Save interval targeting ~30 checkpoints for Post-Hoc EMA."""
+    try:
+        total = int(total_steps)
+    except (TypeError, ValueError):
+        total = 0
+    raw = total / 30 if total > 0 else 150
+    nice = [25, 50, 75, 100, 125, 150, 200, 250, 300, 400, 500]
+    best = min(nice, key=lambda v: abs(v - raw))
+    return max(50, min(500, best))
+
+
+def ema_ui_update(enabled, total_steps, manual_save_steps):
+    """Sync Save/sigma fields with the Post-Hoc EMA checkbox."""
+    if enabled:
+        return (
+            gr.update(value=auto_ema_save_steps(total_steps), interactive=False),
+            gr.update(interactive=True),
+            manual_save_steps,
+        )
+    return (
+        gr.update(value=int(manual_save_steps or 300), interactive=True),
+        gr.update(interactive=False),
+        manual_save_steps,
+    )
+
+
+def run_post_hoc_ema(project_out_dir, project_name, sigma_rel=0.2):
+    """Merge all checkpoints of a finished run with Post-Hoc EMA.
+
+    Runs automatically after a successful training (single or queue job).
+    Set ANIMA_POST_HOC_EMA=0 to disable. Returns a log line.
+    """
+    if os.environ.get("ANIMA_POST_HOC_EMA", "1") == "0":
+        return None, None
+    tool = TRAIN_DIR / "networks" / "lora_post_hoc_ema.py"
+    if not tool.is_file():
+        return "⚠️ Post-Hoc EMA skipped: lora_post_hoc_ema.py not found (sd-scripts v0.13.1 required).", None
+    ckpts = [f for f in project_out_dir.glob("*.safetensors")
+             if not re.search(r"_ema(_latest)?(_s\d+)?$", f.stem)]
+    ckpts.sort(key=lambda f: f.stat().st_mtime)
+    step_ckpts = [f for f in ckpts if re.search(r"-step\d+$", f.stem)]
+    if len(step_ckpts) >= 2:
+        ckpts = step_ckpts  # bare final file duplicates the last step
+    if len(ckpts) < 2:
+        return f"⚠️ Post-Hoc EMA skipped: only {len(ckpts)} checkpoint(s) found.", None
+    out = project_out_dir / f"{project_name}_ema_s{int(round(float(sigma_rel) * 100)):03d}.safetensors"
+    cmd = [str(PORTABLE_PYTHON.resolve()), str(tool.resolve())] + [str(f.resolve()) for f in ckpts] + [
+        "--output_file", str(out.resolve()), "--sigma_rel", str(sigma_rel), "--no_sort",
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800)
+    except Exception as e:
+        return f"⚠️ Post-Hoc EMA failed to run: {e}", None
+    if result.returncode != 0:
+        tail = (result.stderr or result.stdout or "").strip().splitlines()[-3:]
+        return "⚠️ Post-Hoc EMA failed: " + " / ".join(tail), None
+    return f"🧬 Post-Hoc EMA (sigma_rel={sigma_rel}) merged {len(ckpts)} checkpoints -> {out.name}", out
+
+
+
+def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, optimizer, t_steps, save_steps, sample_steps, pos, neg, w, h, s_steps_gen, s_cfg, s_seed, train_seed, batch_size, grad_acc, ema_enabled=True, ema_sigma_rel=0.2):
     global TRAIN_SESSION
 
     # Re-attach FIRST: the page may have been reloaded while a run is going on, and
@@ -1260,6 +1330,16 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
         text, images = session.snapshot()
         yield text, images
         return
+
+    if ema_enabled:
+        try:
+            ema_sigma_rel = float(ema_sigma_rel)
+        except (TypeError, ValueError):
+            ema_sigma_rel = -1
+        if not (0.01 <= ema_sigma_rel <= 1.0):
+            yield "❌ sigma_rel must be between 0.01 and 1.0.", gr.update()
+            return
+        save_steps = auto_ema_save_steps(t_steps)
 
     model_errors = []
     if not dit_p or not os.path.isfile(dit_p): model_errors.append(f"❌ DiT file not found: {dit_p}")
@@ -1414,6 +1494,17 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
         pass  # stop() already logged the message
     elif returncode == 0:
         session.log("✅ Training finished. LoRA saved to the checkpoint folder.")
+        ema_log, ema_path = (run_post_hoc_ema(project_out_dir, project_name, sigma_rel=ema_sigma_rel)
+                             if ema_enabled else (None, None))
+        if ema_log:
+            session.log(ema_log)
+        if ema_path is not None:
+            gen_log = run_ema_test_generation(
+                ema_path, project_name, trigger_word, pos, neg, w, h,
+                s_steps_gen, s_cfg, s_seed, models, sample_dir,
+            )
+            if gen_log:
+                session.log(gen_log)
     else:
         session.log(
             f"❌ Training process exited with code {returncode}. Check the log above "
@@ -1421,6 +1512,72 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
         )
     text, images = session.snapshot()
     yield text, images
+
+
+def run_ema_test_generation(ema_path, project_name, trigger_word, pos, neg, w, h, steps_gen, cfg, seed, models, sample_dir):
+    """Generate one test image with the EMA LoRA, same settings as previews."""
+    if os.environ.get("ANIMA_EMA_TEST_GEN", "1") == "0":
+        return None
+    script = TRAIN_DIR / "anima_minimal_inference.py"
+    if not script.is_file():
+        return "⚠️ EMA test generation skipped: anima_minimal_inference.py not found."
+    trigger = trigger_word.strip()
+    user_prompt = pos.strip().replace("\n", " ")
+    if trigger and not user_prompt.startswith(trigger):
+        actual_pos = f"{trigger}, {user_prompt}" if user_prompt else trigger
+    else:
+        actual_pos = user_prompt if user_prompt else trigger
+    sample_dir.mkdir(parents=True, exist_ok=True)
+    before = {f.name for f in sample_dir.glob("*.png")}
+    cmd = [
+        str(PORTABLE_PYTHON.resolve()), str(script.resolve()),
+        "--dit", str(Path(models["dit_path"]).resolve()),
+        "--text_encoder", str(Path(models["qwen_path"]).resolve()),
+        "--vae", str(Path(models["vae_path"]).resolve()),
+        "--lora_weight", str(ema_path.resolve()),
+        "--lora_multiplier", "1.0",
+        "--prompt", actual_pos,
+        "--negative_prompt", neg.strip().replace("\n", " "),
+        "--image_size", str(int(h)), str(int(w)),
+        "--infer_steps", str(int(steps_gen)),
+        "--guidance_scale", str(float(cfg)),
+        "--flow_shift", "3.0",
+        "--seed", str(int(seed)),
+        "--attn_mode", "sdpa",
+        "--qwen_image_vae_2d",
+        "--save_path", str(sample_dir.resolve()),
+    ]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(TRAIN_DIR.resolve()) + os.pathsep + env.get("PYTHONPATH", "")
+    env.pop("PYTHONSAFEPATH", None)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["CUDA_VISIBLE_DEVICES"] = "0"
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800, env=env, cwd=str(TRAIN_DIR))
+    except Exception as e:
+        return f"⚠️ EMA test generation failed to run: {e}"
+    gen_log_path = sample_dir / "ema_test_gen.log"
+    try:
+        gen_log_path.write_text(
+            "CMD: " + " ".join(cmd) + "\n\n--- stdout ---\n" + (result.stdout or "")
+            + "\n--- stderr ---\n" + (result.stderr or ""),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+    if result.returncode != 0:
+        tail = (result.stderr or result.stdout or "").strip().splitlines()[-3:]
+        return "⚠️ EMA test generation failed: " + " / ".join(tail) + f" (full log: sample/{gen_log_path.name})"
+    new_images = [f for f in sample_dir.glob("*.png") if f.name not in before]
+    if not new_images:
+        return "⚠️ EMA test generation finished but no image was found."
+    newest = max(new_images, key=lambda f: f.stat().st_mtime)
+    target = sample_dir / f"{ema_path.stem}_seed{int(seed)}.png"
+    try:
+        newest.replace(target)
+    except Exception:
+        target = newest
+    return f"🖼️ EMA test image generated -> sample/{target.name}"
 
 
 def load_queue_file():
@@ -1616,7 +1773,19 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B") as ui:
                     batch_size_input = gr.Number(label="Batch Size", value=cs.get("train_batch_size", 1), precision=0)
                 with gr.Row():
                     steps_input = gr.Number(label="Training Steps", value=cs.get("training_steps", 2400), precision=0, elem_classes=["batch-field"])
-                    save_steps_input = gr.Number(label="Save Every n Steps", value=cs.get("save_steps", 300), precision=0)
+                    with gr.Group(elem_classes=["ema-group"]):
+                        with gr.Row():
+                            ema_enabled_input = gr.Checkbox(label="Post-Hoc EMA", value=cs.get("ema_enabled", True), min_width=110)
+                            ema_sigma_input = gr.Number(label="sigma_rel", value=cs.get("ema_sigma_rel", 0.2), step=0.01, min_width=90,
+                                                         interactive=bool(cs.get("ema_enabled", True)))
+                    save_steps_input = gr.Number(
+                        label="Save Every n Steps",
+                        value=(auto_ema_save_steps(cs.get("training_steps", 2400)) if cs.get("ema_enabled", True)
+                               else cs.get("save_steps", 300)),
+                        precision=0,
+                        interactive=not bool(cs.get("ema_enabled", True)),
+                    )
+                    manual_save_steps_state = gr.State(cs.get("manual_save_steps", cs.get("save_steps", 300)))
                     sample_steps_input = gr.Number(label="Preview Every n Steps", value=cs.get("sample_steps", 300), precision=0)
                     grad_acc_input = gr.Number(label="Gradient Accumulation", value=cs.get("gradient_accumulation_steps", 1), precision=0)
 
@@ -1661,16 +1830,25 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B") as ui:
         rank_input, lr_input, optimizer_input, 
         steps_input, save_steps_input, sample_steps_input,
         pos_prompt, neg_prompt, width_input, height_input,
-        sample_steps_gen_input, sample_cfg_input, sample_seed_input, train_seed_val, batch_size_input, grad_acc_input
+        sample_steps_gen_input, sample_cfg_input, sample_seed_input, train_seed_val, batch_size_input, grad_acc_input,
+        ema_enabled_input, ema_sigma_input
     ]
 
     all_settings_list = training_inputs + [
+        manual_save_steps_state,
         side_min_input, side_max_input, tagger_gen_thresh, tagger_char_thresh, tagger_overwrite
     ]
 
     def load_state_on_refresh():
         current_settings = load_settings()
-        return [current_settings.get(k, DEFAULT_SETTINGS[k]) for k in DEFAULT_SETTINGS.keys()]
+        values = [current_settings.get(k, DEFAULT_SETTINGS[k]) for k in DEFAULT_SETTINGS.keys()]
+        if current_settings.get("ema_enabled", True):
+            # The saved save_steps may be a pre-EMA-UI manual value; while
+            # EMA is on the field must show the auto interval.
+            keys = list(DEFAULT_SETTINGS.keys())
+            values[keys.index("save_steps")] = auto_ema_save_steps(
+                current_settings.get("training_steps", 2400))
+        return values
 
     ui.load(fn=load_state_on_refresh, inputs=None, outputs=all_settings_list)    
 
@@ -1681,6 +1859,22 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B") as ui:
         comp.change(fn=auto_save_state, inputs=all_settings_list)
 
     dit_input.change(fn=dit_header_html, inputs=[dit_input], outputs=[dit_header])
+    ema_enabled_input.change(
+        fn=ema_ui_update,
+        inputs=[ema_enabled_input, steps_input, manual_save_steps_state],
+        outputs=[save_steps_input, ema_sigma_input, manual_save_steps_state],
+    )
+    steps_input.change(
+        fn=ema_ui_update,
+        inputs=[ema_enabled_input, steps_input, manual_save_steps_state],
+        outputs=[save_steps_input, ema_sigma_input, manual_save_steps_state],
+    )
+    save_steps_input.change(
+        fn=lambda enabled, value, manual: value if not enabled else manual,
+        inputs=[ema_enabled_input, save_steps_input, manual_save_steps_state],
+        outputs=[manual_save_steps_state],
+    )
+
     crop_btn.click(
         fn=run_smart_crop_ui,
         inputs=[dataset_path, side_min_input, side_max_input, output_log],
