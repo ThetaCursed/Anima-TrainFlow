@@ -25,6 +25,29 @@ import shutil
 from typing import Generator, List, Tuple
 
 CSS = """
+/* Batch queue accent: teal, distinct from the indigo default theme */
+.batch-primary button {
+    background: #0f766e !important;
+    border-color: #0f766e !important;
+    color: #ffffff !important;
+}
+.batch-primary button:hover {
+    background: #115e59 !important;
+    border-color: #115e59 !important;
+}
+.batch-secondary button {
+    background: #134e4a !important;
+    border-color: #0f766e !important;
+    color: #ccfbf1 !important;
+}
+.batch-secondary button:hover {
+    background: #115e59 !important;
+}
+.batch-field label, .batch-field label > span {
+    background: #0f766e !important;
+    color: #ffffff !important;
+}
+
 .gradio-container {
     position: relative !important;
 }
@@ -118,6 +141,7 @@ PORTABLE_PYTHON = ROOT / "python_embeded" / "python.exe"
 TRAIN_BASE = ROOT / "training"
 OUTPUT_BASE = TRAIN_BASE / "output"
 SETTINGS_FILE = TRAIN_BASE / "settings.json"
+QUEUE_FILE = ROOT / "queue.txt"  # batch queue, kept at the TrainFlow root for easy editing
 
 TRAIN_DIR = TRAIN_BASE / "sd-scripts" 
 TRAIN_SCRIPT = TRAIN_DIR / "anima_train_network.py"
@@ -1126,6 +1150,123 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
     yield text, images
 
 
+def load_queue_file():
+    try:
+        return QUEUE_FILE.read_text(encoding="utf-8")
+    except Exception:
+        return ""
+
+
+def save_queue_file(queue_text):
+    try:
+        QUEUE_FILE.write_text(queue_text or "", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def mark_queue_line(line_index, status):
+    """Append '| complete' / '| failed' (+ timestamp) to a queue.txt line.
+
+    Written immediately after each job so an abnormal termination still
+    shows how far the queue got. Completed lines are skipped next run.
+    """
+    try:
+        lines = QUEUE_FILE.read_text(encoding="utf-8").splitlines()
+        if 0 <= line_index < len(lines):
+            stamp = time.strftime("%Y-%m-%d %H:%M")
+            lines[line_index] = lines[line_index].rstrip() + f" | {status} {stamp}"
+            QUEUE_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def append_current_to_queue(queue_text, trigger_word, dataset_path, steps):
+    """Append the current trigger/dataset/steps as a new queue line.
+
+    Returns (queue update, visible state). Exact duplicate unmarked lines
+    are not appended again. The queue area is shown so the result is
+    visible immediately.
+    """
+    trigger = (trigger_word or "").strip()
+    dataset = (dataset_path or "").strip()
+    text = queue_text or ""
+    if trigger and dataset:
+        line = f"{trigger} | {dataset} | {int(steps)}"
+        existing = [l.strip() for l in text.splitlines()]
+        if line not in existing:
+            text = text.rstrip("\n")
+            text = f"{text}\n{line}\n" if text else f"{line}\n"
+            save_queue_file(text)
+    return gr.update(value=text, visible=True), True
+
+
+def parse_training_queue(queue_text):
+    """Parse queue lines: trigger | dataset_path [| steps] [| complete ...].
+
+    Returns (line_index, trigger, dataset, steps) for jobs not yet marked
+    complete. Lines marked '| failed' are retried.
+    """
+    jobs = []
+    for line_index, raw in enumerate((queue_text or "").splitlines()):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [part.strip() for part in line.split("|")]
+        if any(part.startswith("complete") for part in parts[2:]):
+            continue
+        if len(parts) < 2 or not parts[0] or not parts[1]:
+            raise ValueError(f"Invalid queue line (need 'trigger | dataset_path'): {line}")
+        steps = None
+        if len(parts) >= 3 and parts[2] and not parts[2].startswith(("complete", "failed")):
+            steps = int(parts[2])
+            if steps <= 0:
+                raise ValueError(f"Steps must be positive: {line}")
+        jobs.append((line_index, parts[0], parts[1], steps))
+    return jobs
+
+
+def start_queue(queue_text, *training_args):
+    """Run several datasets sequentially with the shared UI settings.
+
+    The queue is saved to queue.txt at the TrainFlow root before starting,
+    and each finished job gets '| complete <timestamp>' appended to its
+    line (failed jobs get '| failed ...' and are retried next run).
+    Completed lines are skipped, so re-running after an abnormal
+    termination resumes from the first unfinished job.
+    """
+    save_queue_file(queue_text)
+    try:
+        jobs = parse_training_queue(queue_text)
+    except ValueError as e:
+        yield f"❌ Queue error: {e}", gr.update()
+        return
+    if not jobs:
+        yield "❌ Queue is empty (or all jobs already complete). Add lines like: trigger | C:/Images/Dataset | 4500", gr.update()
+        return
+
+    results = [f"📋 Queue file: {QUEUE_FILE}"]
+    for index, (line_index, trigger, dataset, steps) in enumerate(jobs, 1):
+        args = list(training_args)
+        args[0], args[1] = trigger, dataset
+        if steps is not None:
+            args[8] = steps  # steps_input position in training_inputs
+        header = f"📋 Queue {index}/{len(jobs)}: {trigger}  ({dataset})"
+        last_text = ""
+        for text, images in start_training(*args):
+            last_text = text
+            prefix = "\n".join(results + [header])
+            yield f"{prefix}\n{text}", images
+        session = TRAIN_SESSION
+        if session is not None and session.stopping:
+            results.append(f"🛑 Queue stopped during {trigger}. (line left unmarked; it will run again next time)")
+            yield "\n".join(results), gr.update()
+            return
+        failed = "❌" in last_text
+        mark_queue_line(line_index, "failed" if failed else "complete")
+        results.append(f"{'❌' if failed else '✅'} {index}/{len(jobs)} {trigger}")
+    yield "\n".join(results + ["🏁 Queue finished. Completed lines stay in queue.txt and are skipped next run; delete the '| complete ...' marks to run them again."]), gr.update()
+
+
 def stop_training():
     if TRAIN_SESSION is not None and TRAIN_SESSION.is_alive():
         return TRAIN_SESSION.stop()
@@ -1169,16 +1310,29 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B") as ui:
         with gr.Row():
             with gr.Column(scale=1):
                 with gr.Row():
-                    trigger_word = gr.Textbox(label="Trigger Word / Project Name", value=cs.get("trigger_word", ""), placeholder="e.g., unique_style")
-                    dataset_path = gr.Textbox(label="Dataset Path (Images + .txt)", value=cs.get("dataset_path", ""), placeholder="C:/Images/MyDataset")
+                    trigger_word = gr.Textbox(label="Trigger Word / Project Name", value=cs.get("trigger_word", ""), placeholder="e.g., unique_style", elem_classes=["batch-field"])
+                    dataset_path = gr.Textbox(label="Dataset Path (Images + .txt)", value=cs.get("dataset_path", ""), placeholder="C:/Images/MyDataset", elem_classes=["batch-field"])
                 with gr.Accordion("🔧 Paths to Models <- Set Once", open=False):
                     dit_input = gr.Textbox(label="DiT", value=cs.get("dit_path", ""))
                     qwen_input = gr.Textbox(label="Qwen3", value=cs.get("qwen_path", ""))
                     vae_input = gr.Textbox(label="VAE", value=cs.get("vae_path", ""))
                 with gr.Row():
-                    start_btn = gr.Button("🚀 Start Training", variant="primary")
-                    stop_btn = gr.Button("🛑 Stop", variant="stop")
-                    folder_btn = gr.Button("📁 Checkpoint Folder", variant="secondary")
+                    start_btn = gr.Button("🚀 Start Training", variant="primary", scale=3, min_width=140)
+                    stop_btn = gr.Button("🛑 Stop", variant="stop", scale=1, min_width=70)
+                    folder_btn = gr.Button("📁 Checkpoint Folder", variant="secondary", scale=2, min_width=150)
+                with gr.Row():
+                    queue_btn = gr.Button("📋 Start Batch", variant="primary", scale=2, min_width=120, elem_classes=["batch-primary"])
+                    queue_toggle_btn = gr.Button("➕ Queue", variant="secondary", scale=1, min_width=80, elem_classes=["batch-secondary"])
+                    queue_reload_btn = gr.Button("🔄 Reload Queue", variant="secondary", scale=2, min_width=130, elem_classes=["batch-secondary"])
+                queue_visible = gr.State(False)
+                queue_input = gr.Textbox(
+                    label="Queue (queue.txt at TrainFlow root): trigger | dataset_path | steps",
+                    value=load_queue_file(),
+                    lines=5,
+                    placeholder="char_a | C:/Images/CharA | 4500\nchar_b | C:/Images/CharB",
+                    visible=False,
+                    elem_classes=["batch-field"],
+                )
             with gr.Column(scale=1):
                 with gr.Row():
                     rank_input = gr.Number(label="Network Rank", value=cs.get("network_rank", 16), precision=0)
@@ -1187,7 +1341,7 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B") as ui:
                     train_seed_val = gr.Number(value=cs.get("train_seed", 42), visible=False)
                     batch_size_input = gr.Number(label="Batch Size", value=cs.get("train_batch_size", 1), precision=0)
                 with gr.Row():
-                    steps_input = gr.Number(label="Training Steps", value=cs.get("training_steps", 2400), precision=0)
+                    steps_input = gr.Number(label="Training Steps", value=cs.get("training_steps", 2400), precision=0, elem_classes=["batch-field"])
                     save_steps_input = gr.Number(label="Save Every n Steps", value=cs.get("save_steps", 300), precision=0)
                     sample_steps_input = gr.Number(label="Preview Every n Steps", value=cs.get("sample_steps", 300), precision=0)
                     grad_acc_input = gr.Number(label="Gradient Accumulation", value=cs.get("gradient_accumulation_steps", 1), precision=0)
@@ -1271,6 +1425,14 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B") as ui:
     )
     
     start_btn.click(fn=start_training, inputs=training_inputs, outputs=[output_log, preview_gallery])
+    queue_btn.click(fn=start_queue, inputs=[queue_input] + training_inputs, outputs=[output_log, preview_gallery])
+    queue_input.change(fn=save_queue_file, inputs=[queue_input], outputs=None)
+    queue_reload_btn.click(fn=load_queue_file, inputs=None, outputs=[queue_input])
+    queue_toggle_btn.click(
+        fn=append_current_to_queue,
+        inputs=[queue_input, trigger_word, dataset_path, steps_input],
+        outputs=[queue_input, queue_visible],
+    )
     stop_btn.click(fn=stop_training, outputs=output_log)
     folder_btn.click(fn=open_output_folder, inputs=[trigger_word], outputs=output_log)
 
