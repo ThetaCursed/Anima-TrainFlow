@@ -226,6 +226,26 @@ HIDDEN_SETTINGS = {
 }
 
 
+def caption_prefix_enabled():
+    """Whether to pass caption_prefix (the trigger word) to sd-scripts.
+
+    The bundled sd-scripts 0.10.5 had a bug where caption_prefix was not
+    applied when text encoder outputs were cached, so the trigger word was
+    effectively never prepended to training captions (unless it was already
+    in the caption .txt files). Upstream fixed this in 0.12.1. To keep the
+    training behavior identical to the bundled version after updating
+    sd-scripts, caption_prefix is NOT passed by default. The trigger word
+    is still used as the project/output name and is still prepended to the
+    preview sample prompt, exactly as before.
+
+    Set ANIMA_APPLY_CAPTION_PREFIX=1 (before launching TrainFlow) to opt
+    into the fixed upstream behavior, where the trigger word is prepended
+    to every training caption. Note that if the caption .txt files already
+    contain the trigger word, it will then appear twice.
+    """
+    return os.environ.get("ANIMA_APPLY_CAPTION_PREFIX", "0") == "1"
+
+
 def analyze_dataset_resolution(dataset_path: str) -> Tuple[int, int]:
     path = Path(dataset_path)
     if not path.exists(): return 512, 768
@@ -288,7 +308,16 @@ def create_dataset_toml(project_name, dataset_path, trigger_word, base_res, max_
     original dataset folder is untouched. Returns (config_path, log_line).
     """
     config_path = out_dir / f"{project_name}_dataset.toml"
-    prefix = f"{trigger_word.strip()}, " if trigger_word.strip() else None
+    # Legacy behavior (bundled sd-scripts 0.10.5): caption_prefix was not
+    # applied to cached text encoder outputs, so the trigger word did not
+    # enter training captions. Keep that by not passing caption_prefix at
+    # all, unless ANIMA_APPLY_CAPTION_PREFIX=1 opts into the fixed
+    # upstream behavior. See caption_prefix_enabled().
+    if caption_prefix_enabled() and trigger_word.strip():
+        prefix = f"{trigger_word.strip()}, "
+    else:
+        prefix = None
+
 
     path = Path(dataset_path)
     valid_exts = {'.png', '.jpg', '.jpeg', '.webp', '.bmp'}
@@ -1168,6 +1197,10 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
     dataset_toml, weight_log = create_dataset_toml(project_name, dataset_path, trigger_word, base_res, max_bucket, project_configs_dir, t_steps, batch_size, grad_acc)
     if weight_log:
         log_lines.append(weight_log)
+    if caption_prefix_enabled():
+        log_lines.append("🏷️ caption_prefix enabled (ANIMA_APPLY_CAPTION_PREFIX=1): trigger word will be prepended to training captions (fixed upstream behavior)")
+    else:
+        log_lines.append("🏷️ caption_prefix disabled (legacy behavior): trigger word is used for project name and preview prompt only, not prepended to training captions")
     training_toml = create_training_toml(project_name, project_configs_dir, project_out_dir, rank, lr, optimizer, t_steps, save_steps, sample_steps, models, prompt_path, train_seed, batch_size, grad_acc)
 
     cmd = [
@@ -1179,6 +1212,7 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
 
     env = os.environ.copy()
     env["PYTHONPATH"] = str(TRAIN_DIR.resolve()) + os.pathsep + env.get("PYTHONPATH", "")
+    env.pop("PYTHONSAFEPATH", None)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONWARNINGS"] = "ignore"
     env["PYTHONUNBUFFERED"] = "1"
