@@ -176,6 +176,7 @@ DEFAULT_SETTINGS = {
     "gradient_accumulation_steps": 1,
     "ema_enabled": True,
     "ema_sigma_rel": 0.2,
+    "trigger_enabled": False,
     "manual_save_steps": 300,
     "side_min": 512,
     "side_max": 768,
@@ -330,7 +331,7 @@ def estimate_gc_skip_blocks(base_res, batch_size, dit_path=None):
     return n_blocks, n_blocks * per_block_gb, source
 
 
-def caption_prefix_enabled():
+def caption_prefix_enabled(trigger_enabled=None):
     """Whether to pass caption_prefix (the trigger word) to sd-scripts.
 
     The bundled sd-scripts 0.10.5 had a bug where caption_prefix was not
@@ -347,6 +348,8 @@ def caption_prefix_enabled():
     to every training caption. Note that if the caption .txt files already
     contain the trigger word, it will then appear twice.
     """
+    if trigger_enabled is not None:
+        return bool(trigger_enabled)
     return os.environ.get("ANIMA_APPLY_CAPTION_PREFIX", "0") == "1"
 
 
@@ -413,9 +416,9 @@ def analyze_dataset_resolution(dataset_path: str) -> Tuple[int, int]:
     return base_res, max_bucket
 
 
-def create_sample_prompts(project_name, trigger_word, pos_prompt, neg_prompt, width, height, steps_gen, cfg, seed, out_dir):
+def create_sample_prompts(project_name, trigger_word, pos_prompt, neg_prompt, width, height, steps_gen, cfg, seed, out_dir, trigger_enabled=False):
     prompt_path = out_dir / f"{project_name}_prompts.txt"
-    trigger = trigger_word.strip()
+    trigger = trigger_word.strip() if trigger_enabled else ""
     user_prompt = pos_prompt.strip().replace("\n", " ")
     
     if trigger and not user_prompt.startswith(trigger):
@@ -437,7 +440,49 @@ def _link_or_copy(src, dst):
         shutil.copy2(src, dst)
 
 
-def create_dataset_toml(project_name, dataset_path, trigger_word, base_res, max_bucket, out_dir, max_steps, batch_size, grad_acc):
+def invalidate_stale_te_cache(dataset_path, trigger_word, trigger_enabled=False):
+    """Delete TE-output caches built under a different trigger condition.
+
+    sd-scripts validates *_anima_te.npz caches by existence/keys only, not
+    by caption content, so toggling Trigger Word (or changing the word
+    while it is on) would silently reuse text-encoder outputs encoded
+    without/with the old trigger. Record the caption_prefix actually
+    applied in .anima_te_cache_trigger.json inside the dataset folder;
+    when it changes, delete only the TE caches (latent caches are
+    unaffected) so they are rebuilt. A missing marker means the caches
+    predate this check and were built with no prefix (legacy behavior).
+    Returns a log line, or None when nothing was deleted.
+    """
+    path = Path(dataset_path)
+    if not path.is_dir():
+        return None
+    prefix = f"{trigger_word.strip()}, " if caption_prefix_enabled(trigger_enabled) and trigger_word.strip() else ""
+    marker = path / ".anima_te_cache_trigger.json"
+    previous = ""
+    try:
+        previous = json.loads(marker.read_text(encoding="utf-8")).get("caption_prefix", "")
+    except Exception:
+        previous = ""
+    log_line = None
+    if prefix != previous:
+        deleted = failed = 0
+        for cache in path.glob("*_anima_te.npz"):
+            try:
+                cache.unlink()
+                deleted += 1
+            except OSError:
+                failed += 1
+        log_line = f"🧹 Trigger condition changed: deleted {deleted} stale TE cache file(s); they will be rebuilt"
+        if failed:
+            log_line += f" ({failed} could not be deleted; remove *_anima_te.npz manually)"
+    try:
+        marker.write_text(json.dumps({"caption_prefix": prefix}), encoding="utf-8")
+    except OSError:
+        if log_line is None:
+            log_line = "⚠️ Could not write .anima_te_cache_trigger.json in the dataset folder; delete *_anima_te.npz manually when toggling Trigger Word"
+    return log_line
+
+def create_dataset_toml(project_name, dataset_path, trigger_word, base_res, max_bucket, out_dir, max_steps, batch_size, grad_acc, trigger_enabled=False):
     """Build the dataset TOML, with optional per-image weights.
 
     Images whose filename starts with w2_..w5_ (e.g. w3_img01.png with
@@ -453,7 +498,7 @@ def create_dataset_toml(project_name, dataset_path, trigger_word, base_res, max_
     # enter training captions. Keep that by not passing caption_prefix at
     # all, unless ANIMA_APPLY_CAPTION_PREFIX=1 opts into the fixed
     # upstream behavior. See caption_prefix_enabled().
-    if caption_prefix_enabled() and trigger_word.strip():
+    if caption_prefix_enabled(trigger_enabled) and trigger_word.strip():
         prefix = f"{trigger_word.strip()}, "
     else:
         prefix = None
@@ -1308,7 +1353,7 @@ def run_post_hoc_ema(project_out_dir, project_name, sigma_rel=0.2):
 
 
 
-def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, optimizer, t_steps, save_steps, sample_steps, pos, neg, w, h, s_steps_gen, s_cfg, s_seed, train_seed, batch_size, grad_acc, ema_enabled=True, ema_sigma_rel=0.2):
+def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, optimizer, t_steps, save_steps, sample_steps, pos, neg, w, h, s_steps_gen, s_cfg, s_seed, train_seed, batch_size, grad_acc, ema_enabled=True, ema_sigma_rel=0.2, trigger_enabled=False):
     global TRAIN_SESSION
 
     # Re-attach FIRST: the page may have been reloaded while a run is going on, and
@@ -1427,14 +1472,17 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
     log_lines.append(f"📐 Auto-Resolution Set: Base {base_res}px, Max Bucket {max_bucket}px")
 
     models = {"dit_path": dit_p, "qwen_path": qwen_p, "vae_path": vae_p}
-    prompt_path = create_sample_prompts(project_name, trigger_word, pos, neg, w, h, s_steps_gen, s_cfg, s_seed, project_configs_dir)
-    dataset_toml, weight_log = create_dataset_toml(project_name, dataset_path, trigger_word, base_res, max_bucket, project_configs_dir, t_steps, batch_size, grad_acc)
+    prompt_path = create_sample_prompts(project_name, trigger_word, pos, neg, w, h, s_steps_gen, s_cfg, s_seed, project_configs_dir, trigger_enabled)
+    te_cache_log = invalidate_stale_te_cache(dataset_path, trigger_word, trigger_enabled)
+    if te_cache_log:
+        log_lines.append(te_cache_log)
+    dataset_toml, weight_log = create_dataset_toml(project_name, dataset_path, trigger_word, base_res, max_bucket, project_configs_dir, t_steps, batch_size, grad_acc, trigger_enabled)
     if weight_log:
         log_lines.append(weight_log)
-    if caption_prefix_enabled():
-        log_lines.append("🏷️ caption_prefix enabled (ANIMA_APPLY_CAPTION_PREFIX=1): trigger word will be prepended to training captions (fixed upstream behavior)")
+    if caption_prefix_enabled(trigger_enabled):
+        log_lines.append("🏷️ Trigger ON: trigger word is prepended to training captions and preview/EMA prompts")
     else:
-        log_lines.append("🏷️ caption_prefix disabled (legacy behavior): trigger word is used for project name and preview prompt only, not prepended to training captions")
+        log_lines.append("🏷️ Trigger OFF: project name only; not prepended to training captions or preview/EMA prompts")
     gc_skip_blocks, gc_extra_gb, gc_source = estimate_gc_skip_blocks(base_res, batch_size, dit_path=dit_p)
     log_lines.append(f"🧱 {dit_model_label(dit_p)}")
     log_lines.append(
@@ -1501,7 +1549,7 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
         if ema_path is not None:
             gen_log = run_ema_test_generation(
                 ema_path, project_name, trigger_word, pos, neg, w, h,
-                s_steps_gen, s_cfg, s_seed, models, sample_dir,
+                s_steps_gen, s_cfg, s_seed, models, sample_dir, trigger_enabled,
             )
             if gen_log:
                 session.log(gen_log)
@@ -1514,14 +1562,14 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
     yield text, images
 
 
-def run_ema_test_generation(ema_path, project_name, trigger_word, pos, neg, w, h, steps_gen, cfg, seed, models, sample_dir):
+def run_ema_test_generation(ema_path, project_name, trigger_word, pos, neg, w, h, steps_gen, cfg, seed, models, sample_dir, trigger_enabled=False):
     """Generate one test image with the EMA LoRA, same settings as previews."""
     if os.environ.get("ANIMA_EMA_TEST_GEN", "1") == "0":
         return None
     script = TRAIN_DIR / "anima_minimal_inference.py"
     if not script.is_file():
         return "⚠️ EMA test generation skipped: anima_minimal_inference.py not found."
-    trigger = trigger_word.strip()
+    trigger = trigger_word.strip() if trigger_enabled else ""
     user_prompt = pos.strip().replace("\n", " ")
     if trigger and not user_prompt.startswith(trigger):
         actual_pos = f"{trigger}, {user_prompt}" if user_prompt else trigger
@@ -1740,7 +1788,8 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B") as ui:
         with gr.Row():
             with gr.Column(scale=1):
                 with gr.Row():
-                    trigger_word = gr.Textbox(label="Trigger Word / Project Name", value=cs.get("trigger_word", ""), placeholder="e.g., unique_style", elem_classes=["batch-field"])
+                    trigger_word = gr.Textbox(label="Project Name", value=cs.get("trigger_word", ""), placeholder="e.g., unique_style", elem_classes=["batch-field"])
+                    trigger_enabled_input = gr.Checkbox(label="Trigger Word", value=cs.get("trigger_enabled", False))
                     dataset_path = gr.Textbox(label="Dataset Path (Images + .txt)", value=cs.get("dataset_path", ""), placeholder="C:/Images/MyDataset", elem_classes=["batch-field"])
                 with gr.Accordion("🔧 Paths to Models <- Set Once", open=False):
                     dit_header = gr.HTML(dit_header_html(cs.get("dit_path", "")))
@@ -1831,7 +1880,7 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B") as ui:
         steps_input, save_steps_input, sample_steps_input,
         pos_prompt, neg_prompt, width_input, height_input,
         sample_steps_gen_input, sample_cfg_input, sample_seed_input, train_seed_val, batch_size_input, grad_acc_input,
-        ema_enabled_input, ema_sigma_input
+        ema_enabled_input, ema_sigma_input, trigger_enabled_input
     ]
 
     all_settings_list = training_inputs + [
