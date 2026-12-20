@@ -177,6 +177,8 @@ DEFAULT_SETTINGS = {
     "ema_enabled": True,
     "ema_sigma_rel": 0.2,
     "trigger_enabled": False,
+    "auto_enabled": False,
+    "train_purpose": "Style(ep=8)",
     "manual_save_steps": 300,
     "side_min": 512,
     "side_max": 768,
@@ -191,6 +193,11 @@ def load_settings():
             with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
             settings.update(data)
+            # Style coefficient was recalibrated 7 -> 8 epochs (2026-12-20);
+            # a settings.json saved before that holds the old label, which
+            # is no longer a dropdown choice.
+            if settings.get("train_purpose") == "Style(ep=7)":
+                settings["train_purpose"] = "Style(ep=8)"
             if "manual_save_steps" not in data:
                 # Settings saved before the Post-Hoc EMA UI: the old
                 # save_steps value is the user's manual interval.
@@ -1353,7 +1360,42 @@ def run_post_hoc_ema(project_out_dir, project_name, sigma_rel=0.2):
 
 
 
-def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, optimizer, t_steps, save_steps, sample_steps, pos, neg, w, h, s_steps_gen, s_cfg, s_seed, train_seed, batch_size, grad_acc, ema_enabled=True, ema_sigma_rel=0.2, trigger_enabled=False):
+def auto_steps_value(dataset_path, train_purpose, batch_size, grad_acc):
+    """Auto steps from dataset image count; None if not computable."""
+    if not dataset_path or not os.path.exists(dataset_path):
+        return None
+    exts = {'.png', '.jpg', '.jpeg', '.webp', '.bmp'}
+    files = [f for f in Path(dataset_path).glob('*')
+             if f.is_file() and f.suffix.lower() in exts]
+    if not files:
+        return None
+    # Weighted count: w2_-w5_ prefixes count as their weight; wA_ gets
+    # the same auto weight create_dataset_toml assigns (~8% exposure).
+    groups, auto_n = {}, 0
+    for f in files:
+        if f.stem.startswith("wA_"):
+            auto_n += 1
+            continue
+        m = re.match(r"w([2-5])_", f.stem)
+        w = int(m.group(1)) if m else 1
+        groups[w] = groups.get(w, 0) + 1
+    count = sum(w * n for w, n in groups.items())
+    if auto_n:
+        try:
+            target = float(os.environ.get("ANIMA_WEIGHT_TARGET_PCT", "8")) / 100
+        except ValueError:
+            target = 0.08
+        target = min(0.5, max(0.01, target))
+        raw = target * count / ((1 - target) * auto_n) if count else 1
+        count += max(1, min(10, round(raw))) * auto_n
+    eff = max(1, int(batch_size or 1) * int(grad_acc or 1))
+    ep, lo, hi = {'Style(ep=8)': (8, 2700, None),
+                  'Chara(ep=14)': (14, 1500, 4500),
+                  'Costume(ep=10)': (10, 1500, 4000),
+                  'Pose(ep=10)': (10, 1500, 4000)}.get(train_purpose, (8, 2700, None))
+    raw = round(count * ep / eff / 50) * 50
+    return int(max(lo, raw if hi is None else min(hi, raw)))
+def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, optimizer, t_steps, save_steps, sample_steps, pos, neg, w, h, s_steps_gen, s_cfg, s_seed, train_seed, batch_size, grad_acc, ema_enabled=True, ema_sigma_rel=0.2, trigger_enabled=False, auto_enabled=False, train_purpose="Style(ep=8)"):
     global TRAIN_SESSION
 
     # Re-attach FIRST: the page may have been reloaded while a run is going on, and
@@ -1376,6 +1418,10 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
         yield text, images
         return
 
+    if auto_enabled:
+        _auto = auto_steps_value(dataset_path, train_purpose, batch_size, grad_acc)
+        if _auto:
+            t_steps = _auto
     if ema_enabled:
         try:
             ema_sigma_rel = float(ema_sigma_rel)
@@ -1658,8 +1704,13 @@ def mark_queue_line(line_index, status):
         pass
 
 
-def append_current_to_queue(queue_text, trigger_word, dataset_path, steps):
+def append_current_to_queue(queue_text, trigger_word, dataset_path, steps,
+                            auto_enabled=False):
     """Append the current trigger/dataset/steps as a new queue line.
+
+    With Auto on, only trigger|dataset is written (no steps), so each
+    queue job recalculates its steps from its own dataset at run time
+    instead of freezing the number shown for the current dataset.
 
     Returns (queue update, visible state). Exact duplicate unmarked lines
     are not appended again. The queue area is shown so the result is
@@ -1669,7 +1720,8 @@ def append_current_to_queue(queue_text, trigger_word, dataset_path, steps):
     dataset = (dataset_path or "").strip()
     text = queue_text or ""
     if trigger and dataset:
-        line = f"{trigger} | {dataset} | {int(steps)}"
+        line = (f"{trigger} | {dataset}" if auto_enabled
+                else f"{trigger} | {dataset} | {int(steps)}")
         existing = [l.strip() for l in text.splitlines()]
         if line not in existing:
             text = text.rstrip("\n")
@@ -1728,6 +1780,9 @@ def start_queue(queue_text, *training_args):
         args[0], args[1] = trigger, dataset
         if steps is not None:
             args[8] = steps  # steps_input position in training_inputs
+            # An explicit steps value on the queue line wins over Auto;
+            # lines without steps recalculate per dataset when Auto is on.
+            args[25] = False  # auto_enabled_input position
         header = f"📋 Queue {index}/{len(jobs)}: {trigger}  ({dataset})"
         last_text = ""
         for text, images in start_training(*args):
@@ -1822,6 +1877,8 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B") as ui:
                     batch_size_input = gr.Number(label="Batch Size", value=cs.get("train_batch_size", 1), precision=0)
                 with gr.Row():
                     steps_input = gr.Number(label="Training Steps", value=cs.get("training_steps", 2400), precision=0, elem_classes=["batch-field"])
+                    auto_enabled_input = gr.Checkbox(label="Auto", value=cs.get("auto_enabled", False))
+                    purpose_input = gr.Dropdown(choices=["Style(ep=8)", "Chara(ep=14)", "Costume(ep=10)", "Pose(ep=10)"], value=cs.get("train_purpose", "Style(ep=8)"), label="Train Purpose")
                     with gr.Group(elem_classes=["ema-group"]):
                         with gr.Row():
                             ema_enabled_input = gr.Checkbox(label="Post-Hoc EMA", value=cs.get("ema_enabled", True), min_width=110)
@@ -1880,7 +1937,7 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B") as ui:
         steps_input, save_steps_input, sample_steps_input,
         pos_prompt, neg_prompt, width_input, height_input,
         sample_steps_gen_input, sample_cfg_input, sample_seed_input, train_seed_val, batch_size_input, grad_acc_input,
-        ema_enabled_input, ema_sigma_input, trigger_enabled_input
+        ema_enabled_input, ema_sigma_input, trigger_enabled_input, auto_enabled_input, purpose_input
     ]
 
     all_settings_list = training_inputs + [
@@ -1888,13 +1945,36 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B") as ui:
         side_min_input, side_max_input, tagger_gen_thresh, tagger_char_thresh, tagger_overwrite
     ]
 
+    def _live_auto_steps(auto_on, ds, purpose, batch, grad, current):
+        if not auto_on:
+            return gr.update()
+        v = auto_steps_value(ds, purpose, batch, grad)
+        return gr.update(value=v) if v else gr.update()
+    for _comp in (auto_enabled_input, dataset_path, purpose_input,
+                  batch_size_input, grad_acc_input):
+        _comp.change(_live_auto_steps,
+                     inputs=[auto_enabled_input, dataset_path, purpose_input,
+                             batch_size_input, grad_acc_input, steps_input],
+                     outputs=steps_input)
+
     def load_state_on_refresh():
         current_settings = load_settings()
         values = [current_settings.get(k, DEFAULT_SETTINGS[k]) for k in DEFAULT_SETTINGS.keys()]
+        keys = list(DEFAULT_SETTINGS.keys())
+        if current_settings.get("auto_enabled"):
+            # Show the Auto value for the saved dataset as it stands now,
+            # not the steps saved last session (files may have changed).
+            _auto = auto_steps_value(
+                current_settings.get("dataset_path"),
+                current_settings.get("train_purpose", "Style(ep=8)"),
+                current_settings.get("train_batch_size", 1),
+                current_settings.get("gradient_accumulation_steps", 1))
+            if _auto:
+                values[keys.index("training_steps")] = _auto
+                current_settings["training_steps"] = _auto
         if current_settings.get("ema_enabled", True):
             # The saved save_steps may be a pre-EMA-UI manual value; while
             # EMA is on the field must show the auto interval.
-            keys = list(DEFAULT_SETTINGS.keys())
             values[keys.index("save_steps")] = auto_ema_save_steps(
                 current_settings.get("training_steps", 2400))
         return values
@@ -1948,7 +2028,8 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B") as ui:
     queue_reload_btn.click(fn=load_queue_file, inputs=None, outputs=[queue_input])
     queue_toggle_btn.click(
         fn=append_current_to_queue,
-        inputs=[queue_input, trigger_word, dataset_path, steps_input],
+        inputs=[queue_input, trigger_word, dataset_path, steps_input,
+                auto_enabled_input],
         outputs=[queue_input, queue_visible],
     )
     stop_btn.click(fn=stop_training, outputs=output_log)
