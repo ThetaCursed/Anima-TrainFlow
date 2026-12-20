@@ -49,6 +49,7 @@ _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
 SHIM_TARGETS = ["anima_train_network.py", "anima_minimal_inference.py"]
 SHIM_MARKER = "TrainFlow overlay patch"
 HYBRID_CACHE_PATCH = ROOT / "patches" / "hybrid-cache.patch"
+METRIC_LOGGING_PATCH = ROOT / "patches" / "metric-logging.patch"
 
 
 def apply_shims(sd_dir: Path) -> list[str]:
@@ -168,6 +169,10 @@ def main() -> int:
     parser.add_argument("--version", default=PINNED_VERSION)
     parser.add_argument("--zip", dest="zip_path", help="local release ZIP instead of downloading")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--with-metric-logging", action="store_true",
+                        help="also apply patches/metric-logging.patch "
+                             "(optional; d/norm/grad/VRAM/effective-epoch "
+                             "progress logging)")
     parser.add_argument("--with-hybrid-cache", action="store_true",
                         help="also apply patches/hybrid-cache.patch "
                              "(optional; preloads disk caches into RAM)")
@@ -219,6 +224,13 @@ def main() -> int:
 
     applied = apply_shims(SD_DIR)
     print(f"  shims  : {', '.join(applied) if applied else 'already present'}")
+    if args.with_metric_logging:
+        status = apply_unified_diff(METRIC_LOGGING_PATCH, ROOT)
+        if status.startswith("FAILED"):
+            print(f"  WARNING: metric logging patch {status}")
+            print("           Continuing without it; training is unaffected.")
+        else:
+            print(f"  metric logging patch: {status}")
     if args.with_hybrid_cache:
         status = apply_unified_diff(HYBRID_CACHE_PATCH, ROOT)
         if status.startswith("FAILED"):
@@ -231,6 +243,7 @@ def main() -> int:
         f"installed {datetime.datetime.now().isoformat(timespec='seconds')} "
         f"by update_sd_scripts.py"
         + (" with hybrid cache patch" if args.with_hybrid_cache else "")
+        + (" with metric logging patch" if args.with_metric_logging else "")
         + "\n",
         encoding="utf-8",
     )
