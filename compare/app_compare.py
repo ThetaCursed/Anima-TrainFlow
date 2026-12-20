@@ -607,13 +607,21 @@ def plan_summary(selected, table):
             f"= {n_proj * n_cfg * 15} images**, max {n_cfg * 14} judgments/project "
             f"({n_proj * n_cfg * 14} total)")
 
-CSS = """
-.gradio-container, .gradio-container > .main, .gradio-container .wrap {
-  max-width: 100% !important; width: 100% !important; }
-.gradio-container { padding-left: 12px !important; padding-right: 12px !important; }
-.blind-img img { width: 100% !important; height: 78vh !important; object-fit: contain !important; }
-"""
-with gr.Blocks(title="Anima Trainflow Compare", css=CSS) as ui:
+CSS = ".blind-img img { width: 100% !important; height: 78vh !important; object-fit: contain !important; }"
+HEAD = """<style>
+@media (pointer: coarse) and (hover: none), (max-width: 1000px) {
+  .gradio-container, .gradio-container .main, .gradio-container .wrap,
+  .gradio-container .contain, .gradio-container .tabs, .gradio-container .tabitem,
+  .gradio-container .column, .gradio-container .form {
+    padding-left: 0 !important; padding-right: 0 !important;
+    margin-left: 0 !important; margin-right: 0 !important;
+    max-width: 100vw !important; width: 100% !important; }
+  .gradio-container .block { padding: 2px !important; }
+  .gradio-container .row { gap: 4px !important; }
+  .blind-img img { height: 72vh !important; }
+}
+</style>"""
+with gr.Blocks(title="Anima Trainflow Compare", fill_width=True) as ui:
     gr.Markdown("# Anima Trainflow Compare")
     with gr.Tab("Generate"):
         proj_check = gr.CheckboxGroup(choices=projects(), label="Project")
@@ -675,4 +683,4 @@ with gr.Blocks(title="Anima Trainflow Compare", css=CSS) as ui:
                           inputs=proj_dd, outputs=outputs)
 
 if __name__ == "__main__":
-    ui.launch(inbrowser=True, theme=gr.themes.Soft())
+    ui.launch(inbrowser=True, theme=gr.themes.Soft(), css=CSS, head=HEAD)
