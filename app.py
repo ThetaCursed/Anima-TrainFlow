@@ -10,6 +10,13 @@ import math
 from collections import deque
 from pathlib import Path
 import sys
+import warnings
+warnings.filterwarnings("ignore", message=".*HTTP_422_UNPROCESSABLE_ENTITY.*")
+try:
+    from starlette.exceptions import StarletteDeprecationWarning
+    warnings.filterwarnings("ignore", category=StarletteDeprecationWarning)
+except Exception:
+    pass
 import gradio as gr
 import psutil
 from PIL import Image
@@ -26,29 +33,47 @@ from typing import Generator, List, Tuple
 
 CSS = """
 /* Batch queue accent: teal, distinct from the indigo default theme */
-.batch-primary button {
+button.batch-primary {
     background: #0f766e !important;
     border-color: #0f766e !important;
     color: #ffffff !important;
 }
-.batch-primary button:hover {
+button.batch-primary:hover {
     background: #115e59 !important;
     border-color: #115e59 !important;
 }
-.batch-secondary button {
+button.batch-secondary {
     background: #134e4a !important;
     border-color: #0f766e !important;
     color: #ccfbf1 !important;
 }
-.batch-secondary button:hover {
+button.batch-secondary:hover {
     background: #115e59 !important;
 }
 .ema-group { border: 1px solid #312e81; border-radius: 8px; padding: 4px 8px; }
-.dit-chip { background: #4f46e5; color: #fff; font-weight: 700; border-radius: 6px; padding: 2px 10px; margin-right: 8px; }
-.batch-field label, .batch-field label > span {
+.dit-chip { background: #4f46e5; color: #fff; font-weight: 700; border-radius: 6px; padding: 3px 10px; display: inline-block; line-height: 18px; margin-right: 8px; }
+.batch-field label {
+    background: transparent !important;
+}
+.batch-field label > span {
     background: #0f766e !important;
     color: #ffffff !important;
+    display: inline-block !important;
+    width: fit-content !important;
 }
+.equal-btns > * { flex: 1 1 0 !important; min-width: 0 !important; }
+.equal-btns button { white-space: nowrap !important; width: 100% !important; }
+div.mini-check.block { background: transparent !important; border: none !important; box-shadow: none !important; }
+.mini-check label { white-space: nowrap !important; font-size: 12px !important; }
+.tf-chip { margin-left: -6px; background: #0f766e; color: #fff; font-weight: 700; border-radius: 6px; padding: 4px 10px; white-space: nowrap; display: inline-block; line-height: 18px; font-size: 14px; }
+.no-gap { gap: 0 !important; justify-content: flex-start !important; background: var(--block-background-fill) !important; align-items: center !important; }
+.no-gap .block { border-radius: 0 !important; border: none !important; box-shadow: none !important; background: transparent !important; outline: none !important; padding: 0 8px !important; }
+.chip-row { height: 24px !important; max-height: 24px !important; margin-bottom: 2px !important; }
+div.purpose-dd.block { background: var(--block-background-fill) !important; }
+.purpose-box { background: transparent !important; }
+.top-box { min-height: 100px !important; }
+div.tall-box.block { min-height: 112px !important; }
+.no-gap .form { background: transparent !important; border: none !important; box-shadow: none !important; }
 
 .gradio-container {
     position: relative !important;
@@ -488,6 +513,7 @@ def invalidate_stale_te_cache(dataset_path, trigger_word, trigger_enabled=False)
         if log_line is None:
             log_line = "⚠️ Could not write .anima_te_cache_trigger.json in the dataset folder; delete *_anima_te.npz manually when toggling Trigger Word"
     return log_line
+
 
 def create_dataset_toml(project_name, dataset_path, trigger_word, base_res, max_bucket, out_dir, max_steps, batch_size, grad_acc, trigger_enabled=False):
     """Build the dataset TOML, with optional per-image weights.
@@ -1360,6 +1386,7 @@ def run_post_hoc_ema(project_out_dir, project_name, sigma_rel=0.2):
 
 
 
+
 def auto_steps_value(dataset_path, train_purpose, batch_size, grad_acc):
     """Auto steps from dataset image count; None if not computable."""
     if not dataset_path or not os.path.exists(dataset_path):
@@ -1395,6 +1422,7 @@ def auto_steps_value(dataset_path, train_purpose, batch_size, grad_acc):
                   'Pose(ep=10)': (10, 1500, 4000)}.get(train_purpose, (8, 2700, None))
     raw = round(count * ep / eff / 50) * 50
     return int(max(lo, raw if hi is None else min(hi, raw)))
+
 def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, optimizer, t_steps, save_steps, sample_steps, pos, neg, w, h, s_steps_gen, s_cfg, s_seed, train_seed, batch_size, grad_acc, ema_enabled=True, ema_sigma_rel=0.2, trigger_enabled=False, auto_enabled=False, train_purpose="Style(ep=8)"):
     global TRAIN_SESSION
 
@@ -1711,7 +1739,6 @@ def append_current_to_queue(queue_text, trigger_word, dataset_path, steps,
     With Auto on, only trigger|dataset is written (no steps), so each
     queue job recalculates its steps from its own dataset at run time
     instead of freezing the number shown for the current dataset.
-
     Returns (queue update, visible state). Exact duplicate unmarked lines
     are not appended again. The queue area is shown so the result is
     visible immediately.
@@ -1727,7 +1754,7 @@ def append_current_to_queue(queue_text, trigger_word, dataset_path, steps,
             text = text.rstrip("\n")
             text = f"{text}\n{line}\n" if text else f"{line}\n"
             save_queue_file(text)
-    return gr.update(value=text, visible=True), True
+    return gr.update(value=text), gr.update(open=True)
 
 
 def parse_training_queue(queue_text):
@@ -1843,57 +1870,69 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B") as ui:
         with gr.Row():
             with gr.Column(scale=1):
                 with gr.Row():
-                    trigger_word = gr.Textbox(label="Project Name", value=cs.get("trigger_word", ""), placeholder="e.g., unique_style", elem_classes=["batch-field"])
-                    trigger_enabled_input = gr.Checkbox(label="Trigger Word", value=cs.get("trigger_enabled", False))
-                    dataset_path = gr.Textbox(label="Dataset Path (Images + .txt)", value=cs.get("dataset_path", ""), placeholder="C:/Images/MyDataset", elem_classes=["batch-field"])
+                    with gr.Column(scale=2, min_width=0, elem_classes=["no-gap", "top-box"]):
+                        with gr.Row(elem_classes=["no-gap"]):
+                            gr.HTML('<span class="tf-chip">Project Name</span>', min_width=130)
+                            trigger_enabled_input = gr.Checkbox(label="Trigger Word", value=cs.get("trigger_enabled", False), scale=1, min_width=0, container=False, elem_classes=["mini-check"])
+                        trigger_word = gr.Textbox(label="", show_label=False, value=cs.get("trigger_word", ""), placeholder="e.g., unique_style", min_width=0, elem_classes=["batch-field"])
+                    with gr.Column(scale=2, min_width=0, elem_classes=["no-gap", "top-box"]):
+                        with gr.Row(elem_classes=["no-gap"]):
+                            gr.HTML('<span class="tf-chip">Dataset Path (Images + .txt)</span>', min_width=230)
+                        dataset_path = gr.Textbox(label="", show_label=False, value=cs.get("dataset_path", ""), placeholder="C:/Images/MyDataset", min_width=0, elem_classes=["batch-field"])
                 with gr.Accordion("🔧 Paths to Models <- Set Once", open=False):
                     dit_header = gr.HTML(dit_header_html(cs.get("dit_path", "")))
                     dit_input = gr.Textbox(label="DiT", show_label=False, value=cs.get("dit_path", ""))
                     qwen_input = gr.Textbox(label="Qwen3", value=cs.get("qwen_path", ""))
                     vae_input = gr.Textbox(label="VAE", value=cs.get("vae_path", ""))
-                with gr.Row():
-                    start_btn = gr.Button("🚀 Start Training", variant="primary", scale=3, min_width=140)
-                    stop_btn = gr.Button("🛑 Stop", variant="stop", scale=1, min_width=70)
-                    folder_btn = gr.Button("📁 Checkpoint Folder", variant="secondary", scale=2, min_width=150)
-                with gr.Row():
-                    queue_btn = gr.Button("📋 Start Batch", variant="primary", scale=2, min_width=120, elem_classes=["batch-primary"])
-                    queue_toggle_btn = gr.Button("➕ Queue", variant="secondary", scale=1, min_width=80, elem_classes=["batch-secondary"])
-                    queue_reload_btn = gr.Button("🔄 Reload Queue", variant="secondary", scale=2, min_width=130, elem_classes=["batch-secondary"])
+                with gr.Row(elem_classes=["equal-btns"]):
+                    start_btn = gr.Button("🚀 Start Training", variant="primary", scale=1, min_width=0)
+                    stop_btn = gr.Button("🛑 Stop", variant="stop", scale=1, min_width=0)
+                    folder_btn = gr.Button("📁 Checkpoint Folder", variant="secondary", scale=1, min_width=0)
+                with gr.Row(elem_classes=["equal-btns"]):
+                    queue_btn = gr.Button("📋 Start Batch", variant="primary", scale=1, min_width=0, elem_classes=["batch-primary"])
+                    queue_toggle_btn = gr.Button("➕ Queue", variant="secondary", scale=1, min_width=0, elem_classes=["batch-secondary"])
+                    queue_reload_btn = gr.Button("🔄 Reload Queue", variant="secondary", scale=1, min_width=0, elem_classes=["batch-secondary"])
                 queue_visible = gr.State(False)
-                queue_input = gr.Textbox(
-                    label="Queue (queue.txt at TrainFlow root): trigger | dataset_path | steps",
-                    value=load_queue_file(),
-                    lines=5,
-                    placeholder="char_a | C:/Images/CharA | 4500\nchar_b | C:/Images/CharB",
-                    visible=False,
-                    elem_classes=["batch-field"],
-                )
+                with gr.Accordion("Queue (queue.txt at TrainFlow root): Project Name | dataset_path | steps", open=False) as queue_accordion:
+                    queue_input = gr.Textbox(
+                        label="Queue (queue.txt at TrainFlow root): Project Name | dataset_path | steps",
+                        show_label=False,
+                        value=load_queue_file(),
+                        lines=5,
+                        placeholder="char_a | C:/Images/CharA | 4500\nchar_b | C:/Images/CharB",
+                        elem_classes=["batch-field"],
+                    )
             with gr.Column(scale=1):
                 with gr.Row():
-                    rank_input = gr.Number(label="Network Rank", value=cs.get("network_rank", 16), precision=0)
-                    lr_input = gr.Textbox(label="Learning Rate", value=cs.get("learning_rate", "1.0"))
-                    optimizer_input = gr.Dropdown(label="Optimizer", choices=["Prodigy", "AdamW8bit", "AdamW"], value=cs.get("optimizer", "Prodigy"))
+                    rank_input = gr.Number(label="Network Rank", value=cs.get("network_rank", 16), precision=0, scale=1, min_width=0)
+                    lr_input = gr.Textbox(label="Learning Rate", value=cs.get("learning_rate", "1.0"), scale=1, min_width=0)
+                    optimizer_input = gr.Dropdown(label="Optimizer", choices=["Prodigy", "AdamW8bit", "AdamW"], value=cs.get("optimizer", "Prodigy"), scale=1, min_width=0)
                     train_seed_val = gr.Number(value=cs.get("train_seed", 42), visible=False)
-                    batch_size_input = gr.Number(label="Batch Size", value=cs.get("train_batch_size", 1), precision=0)
+                    batch_size_input = gr.Number(label="Batch Size", value=cs.get("train_batch_size", 1), precision=0, scale=1, min_width=0)
                 with gr.Row():
-                    steps_input = gr.Number(label="Training Steps", value=cs.get("training_steps", 2400), precision=0, elem_classes=["batch-field"])
-                    auto_enabled_input = gr.Checkbox(label="Auto", value=cs.get("auto_enabled", False))
-                    purpose_input = gr.Dropdown(choices=["Style(ep=8)", "Chara(ep=14)", "Costume(ep=10)", "Pose(ep=10)"], value=cs.get("train_purpose", "Style(ep=8)"), label="Train Purpose")
-                    with gr.Group(elem_classes=["ema-group"]):
-                        with gr.Row():
-                            ema_enabled_input = gr.Checkbox(label="Post-Hoc EMA", value=cs.get("ema_enabled", True), min_width=110)
-                            ema_sigma_input = gr.Number(label="sigma_rel", value=cs.get("ema_sigma_rel", 0.2), step=0.01, min_width=90,
-                                                         interactive=bool(cs.get("ema_enabled", True)))
                     save_steps_input = gr.Number(
                         label="Save Every n Steps",
                         value=(auto_ema_save_steps(cs.get("training_steps", 2400)) if cs.get("ema_enabled", True)
                                else cs.get("save_steps", 300)),
-                        precision=0,
+                        precision=0, scale=1, min_width=0, elem_classes=["tall-box"],
                         interactive=not bool(cs.get("ema_enabled", True)),
                     )
                     manual_save_steps_state = gr.State(cs.get("manual_save_steps", cs.get("save_steps", 300)))
-                    sample_steps_input = gr.Number(label="Preview Every n Steps", value=cs.get("sample_steps", 300), precision=0)
-                    grad_acc_input = gr.Number(label="Gradient Accumulation", value=cs.get("gradient_accumulation_steps", 1), precision=0)
+                    sample_steps_input = gr.Number(label="Preview Every n Steps", value=cs.get("sample_steps", 300), precision=0, scale=1, min_width=0, elem_classes=["tall-box"])
+                    grad_acc_input = gr.Number(label="Gradient Accumulation", value=cs.get("gradient_accumulation_steps", 1), precision=0, scale=1, min_width=0, elem_classes=["tall-box"])
+                with gr.Row():
+                    with gr.Column(scale=1, min_width=0, elem_classes=["no-gap"]):
+                        with gr.Row(elem_classes=["no-gap", "chip-row"]):
+                            gr.HTML('<span class="tf-chip">TrainSteps</span>', min_width=90, scale=1)
+                            auto_enabled_input = gr.Checkbox(label="Auto", value=cs.get("auto_enabled", False), scale=1, min_width=0, container=False, elem_classes=["mini-check"])
+                        steps_input = gr.Number(label="", show_label=False, value=cs.get("training_steps", 2400), precision=0, min_width=0, elem_classes=["batch-field"])
+                    purpose_input = gr.Dropdown(choices=["Style(ep=8)", "Chara(ep=14)", "Costume(ep=10)", "Pose(ep=10)"], value=cs.get("train_purpose", "Style(ep=8)"), label="Train Purpose", scale=1, min_width=0, elem_classes=["purpose-dd"])
+                    with gr.Column(scale=1, min_width=0, elem_classes=["no-gap"]):
+                        with gr.Row(elem_classes=["no-gap", "chip-row"]):
+                            gr.HTML('<span class="tf-chip" style="background:#4f46e5">sigmarel</span>', min_width=70, scale=1)
+                            ema_enabled_input = gr.Checkbox(label="PH_EMA", value=cs.get("ema_enabled", True), scale=1, min_width=0, container=False, elem_classes=["mini-check"])
+                        ema_sigma_input = gr.Number(label="", show_label=False, value=cs.get("ema_sigma_rel", 0.2), step=0.01, min_width=0,
+                                                     interactive=bool(cs.get("ema_enabled", True)))
 
     with gr.Row():
         with gr.Column(scale=1):
@@ -2030,7 +2069,7 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B") as ui:
         fn=append_current_to_queue,
         inputs=[queue_input, trigger_word, dataset_path, steps_input,
                 auto_enabled_input],
-        outputs=[queue_input, queue_visible],
+        outputs=[queue_input, queue_accordion],
     )
     stop_btn.click(fn=stop_training, outputs=output_log)
     folder_btn.click(fn=open_output_folder, inputs=[trigger_word], outputs=output_log)
