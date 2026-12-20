@@ -25,6 +25,31 @@ import shutil
 from typing import Generator, List, Tuple
 
 CSS = """
+/* Batch queue accent: teal, distinct from the indigo default theme */
+.batch-primary button {
+    background: #0f766e !important;
+    border-color: #0f766e !important;
+    color: #ffffff !important;
+}
+.batch-primary button:hover {
+    background: #115e59 !important;
+    border-color: #115e59 !important;
+}
+.batch-secondary button {
+    background: #134e4a !important;
+    border-color: #0f766e !important;
+    color: #ccfbf1 !important;
+}
+.batch-secondary button:hover {
+    background: #115e59 !important;
+}
+.ema-group { border: 1px solid #312e81; border-radius: 8px; padding: 4px 8px; }
+.dit-chip { background: #4f46e5; color: #fff; font-weight: 700; border-radius: 6px; padding: 2px 10px; margin-right: 8px; }
+.batch-field label, .batch-field label > span {
+    background: #0f766e !important;
+    color: #ffffff !important;
+}
+
 .gradio-container {
     position: relative !important;
 }
@@ -118,6 +143,7 @@ PORTABLE_PYTHON = ROOT / "python_embeded" / "python.exe"
 TRAIN_BASE = ROOT / "training"
 OUTPUT_BASE = TRAIN_BASE / "output"
 SETTINGS_FILE = TRAIN_BASE / "settings.json"
+QUEUE_FILE = ROOT / "queue.txt"  # batch queue, kept at the TrainFlow root for easy editing
 
 TRAIN_DIR = TRAIN_BASE / "sd-scripts" 
 TRAIN_SCRIPT = TRAIN_DIR / "anima_train_network.py"
@@ -148,6 +174,12 @@ DEFAULT_SETTINGS = {
     "train_seed": 42,
     "train_batch_size": 1,
     "gradient_accumulation_steps": 1,
+    "ema_enabled": True,
+    "ema_sigma_rel": 0.2,
+    "trigger_enabled": False,
+    "auto_enabled": False,
+    "train_purpose": "Style(ep=8)",
+    "manual_save_steps": 300,
     "side_min": 512,
     "side_max": 768,
     "tagger_gen_thresh": 0.35,
@@ -159,7 +191,18 @@ def load_settings():
     if SETTINGS_FILE.exists():
         try:
             with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-                settings.update(json.load(f))
+                data = json.load(f)
+            settings.update(data)
+            # Style coefficient was recalibrated 7 -> 8 epochs (2026-12-20);
+            # a settings.json saved before that holds the old label, which
+            # is no longer a dropdown choice.
+            if settings.get("train_purpose") == "Style(ep=7)":
+                settings["train_purpose"] = "Style(ep=8)"
+            if "manual_save_steps" not in data:
+                # Settings saved before the Post-Hoc EMA UI: the old
+                # save_steps value is the user's manual interval.
+                settings["manual_save_steps"] = data.get(
+                    "save_steps", settings["save_steps"])
         except Exception:
             pass
     return settings
@@ -202,6 +245,157 @@ HIDDEN_SETTINGS = {
 }
 
 
+def detect_dit_blocks(dit_path):
+    """Count DiT blocks from a safetensors header (28 = Anima 2B, 40 = 2.9B).
+
+    Reads only the JSON header, so it is fast even for multi-GB files.
+    Returns None when the file cannot be read or has no block keys.
+    """
+    try:
+        with open(dit_path, "rb") as f:
+            header_len = int.from_bytes(f.read(8), "little")
+            if header_len <= 0 or header_len > 100_000_000:
+                return None
+            header = json.loads(f.read(header_len))
+    except Exception:
+        return None
+    max_index = -1
+    for key in header:
+        k = key
+        for prefix in ("net.", "model.diffusion_model."):
+            if k.startswith(prefix):
+                k = k[len(prefix):]
+        if k.startswith("blocks."):
+            try:
+                max_index = max(max_index, int(k.split(".")[1]))
+            except (IndexError, ValueError):
+                pass
+    return max_index + 1 if max_index >= 0 else None
+
+
+def dit_header_html(dit_path):
+    return f'<span class="dit-chip">DiT</span>{dit_model_label(dit_path)}'
+
+
+def dit_model_label(dit_path):
+    blocks = detect_dit_blocks(dit_path)
+    if blocks is None:
+        return "DiT model: unknown (file not readable yet)"
+    name = {28: "Anima 2B", 40: "Anima 2.9B"}.get(blocks, "Anima (custom)")
+    return f"DiT model: {name} ({blocks} blocks)"
+
+
+def estimate_gc_skip_blocks(base_res, batch_size, dit_path=None):
+    """Estimate a conservative --gradient_checkpointing_skip_blocks value.
+
+    Partial gradient checkpointing keeps the activations of the last N DiT
+    blocks instead of recomputing them in the backward pass. The math is
+    identical; the only cost is VRAM. Upstream sd-scripts measurements
+    (Anima, about 1MP, batch 1) put the cost at roughly 0.48 GB per skipped
+    block, scaling with image area and batch size.
+
+    This deliberately targets only about 2.0 GB of extra VRAM (the measured
+    training usage on the target machine is 8.7/12.0 GB, so this keeps a
+    wide margin for preview generation and the desktop), and clamps N to
+    0..14. Examples at batch 1: 512px -> 10, 640px -> 6, 768px -> 4,
+    1024px -> 4.
+
+    Set the ANIMA_GC_SKIP_BLOCKS environment variable (before launching
+    TrainFlow) to override the estimate; 0 disables partial checkpointing
+    and restores the previous behavior.
+
+    Returns (n_blocks, estimated_extra_vram_gb, source_description).
+    """
+    area_ratio = (float(base_res) ** 2 / 1048576.0) * max(1, int(batch_size))
+    per_block_gb = 0.48 * area_ratio
+
+    env_value = os.environ.get("ANIMA_GC_SKIP_BLOCKS")
+    if env_value is not None and env_value.strip() != "":
+        try:
+            n_blocks = int(env_value)
+        except ValueError:
+            n_blocks = None
+        if n_blocks is not None:
+            n_blocks = max(0, min(detect_dit_blocks(dit_path) or 28, n_blocks))
+            return n_blocks, n_blocks * per_block_gb, "ANIMA_GC_SKIP_BLOCKS override"
+
+    if per_block_gb <= 0:
+        return 0, 0.0, "auto (safe)"
+    # Larger DiT variants (2.9B = 40 blocks vs 2B = 28) carry roughly
+    # 0.15GB of extra BF16 weights per additional block; subtract most
+    # of that from the budget so total VRAM stays in the same range
+    # (2.9B at 1024px/batch 1 -> N=1, expected around 10GB on 12GB).
+    # Lower resolutions use far less activation memory, so part of the
+    # budget is handed back there.
+    blocks = detect_dit_blocks(dit_path) if dit_path else None
+    extra_weight_gb = max(0, (blocks or 28) - 28) * 0.10
+    handback_gb = max(0.0, 1.0 - min(area_ratio, 1.0)) * 2.0 if extra_weight_gb else 0.0
+    budget_gb = max(0.0, 2.0 - extra_weight_gb + handback_gb)
+    n_blocks = int(budget_gb // per_block_gb)
+    n_blocks = max(0, min(14, n_blocks))
+    source = f"auto (~{budget_gb:.1f}GB budget"
+    source += f", {blocks} blocks)" if blocks else ")"
+    return n_blocks, n_blocks * per_block_gb, source
+
+
+def caption_prefix_enabled(trigger_enabled=None):
+    """Whether to pass caption_prefix (the trigger word) to sd-scripts.
+
+    The bundled sd-scripts 0.10.5 had a bug where caption_prefix was not
+    applied when text encoder outputs were cached, so the trigger word was
+    effectively never prepended to training captions (unless it was already
+    in the caption .txt files). Upstream fixed this in 0.12.1. To keep the
+    training behavior identical to the bundled version after updating
+    sd-scripts, caption_prefix is NOT passed by default. The trigger word
+    is still used as the project/output name and is still prepended to the
+    preview sample prompt, exactly as before.
+
+    Set ANIMA_APPLY_CAPTION_PREFIX=1 (before launching TrainFlow) to opt
+    into the fixed upstream behavior, where the trigger word is prepended
+    to every training caption. Note that if the caption .txt files already
+    contain the trigger word, it will then appear twice.
+    """
+    if trigger_enabled is not None:
+        return bool(trigger_enabled)
+    return os.environ.get("ANIMA_APPLY_CAPTION_PREFIX", "0") == "1"
+
+
+def resolve_torch_compile():
+    """Whether to enable per-block torch.compile for this training run.
+
+    Opt-in only: set ANIMA_COMPILE=1 (before launching TrainFlow). The
+    default (unset, or any other value) leaves the training config
+    completely unchanged. Per-block torch.compile is implemented upstream
+    (sd-scripts >= 0.11.1, library/compile_utils.py) and needs Triton
+    (triton-windows on Windows) installed in this same python_embeded.
+
+    TrainFlow and the trainer subprocess share python_embeded, so checking
+    whether the triton package is findable from here is a valid pre-check
+    for the trainer. find_spec only locates the package without importing
+    it; if it is missing, compile is disabled with a warning instead of
+    letting the trainer fail later. A present-but-broken Triton install
+    can still fail inside the trainer; unset ANIMA_COMPILE to fall back.
+
+    Returns (enabled, log_message_or_None).
+    """
+    if os.environ.get("ANIMA_COMPILE", "0") != "1":
+        return False, None
+    import importlib.util
+    try:
+        triton_spec = importlib.util.find_spec("triton")
+    except Exception:
+        triton_spec = None
+    if triton_spec is None:
+        return False, (
+            "⚠️ torch.compile requested (ANIMA_COMPILE=1) but triton is not "
+            "installed in python_embeded; continuing WITHOUT torch.compile. "
+            "Install triton-windows (see README) to enable it."
+        )
+    return True, (
+        "⚡ torch.compile enabled (ANIMA_COMPILE=1): per-block compile, "
+        "first epoch will be slower due to compilation"
+    )
+
 def analyze_dataset_resolution(dataset_path: str) -> Tuple[int, int]:
     path = Path(dataset_path)
     if not path.exists(): return 512, 768
@@ -229,9 +423,9 @@ def analyze_dataset_resolution(dataset_path: str) -> Tuple[int, int]:
     return base_res, max_bucket
 
 
-def create_sample_prompts(project_name, trigger_word, pos_prompt, neg_prompt, width, height, steps_gen, cfg, seed, out_dir):
+def create_sample_prompts(project_name, trigger_word, pos_prompt, neg_prompt, width, height, steps_gen, cfg, seed, out_dir, trigger_enabled=False):
     prompt_path = out_dir / f"{project_name}_prompts.txt"
-    trigger = trigger_word.strip()
+    trigger = trigger_word.strip() if trigger_enabled else ""
     user_prompt = pos_prompt.strip().replace("\n", " ")
     
     if trigger and not user_prompt.startswith(trigger):
@@ -244,45 +438,169 @@ def create_sample_prompts(project_name, trigger_word, pos_prompt, neg_prompt, wi
     with open(prompt_path, "w", encoding="utf-8") as f: f.write(prompt_str)
     return str(prompt_path)
 
-def create_dataset_toml(project_name, dataset_path, trigger_word, base_res, max_bucket, out_dir, max_steps, batch_size, grad_acc):
+def _link_or_copy(src, dst):
+    try:
+        if dst.exists():
+            dst.unlink()
+        os.link(src, dst)
+    except Exception:
+        shutil.copy2(src, dst)
+
+
+def invalidate_stale_te_cache(dataset_path, trigger_word, trigger_enabled=False):
+    """Delete TE-output caches built under a different trigger condition.
+
+    sd-scripts validates *_anima_te.npz caches by existence/keys only, not
+    by caption content, so toggling Trigger Word (or changing the word
+    while it is on) would silently reuse text-encoder outputs encoded
+    without/with the old trigger. Record the caption_prefix actually
+    applied in .anima_te_cache_trigger.json inside the dataset folder;
+    when it changes, delete only the TE caches (latent caches are
+    unaffected) so they are rebuilt. A missing marker means the caches
+    predate this check and were built with no prefix (legacy behavior).
+    Returns a log line, or None when nothing was deleted.
+    """
+    path = Path(dataset_path)
+    if not path.is_dir():
+        return None
+    prefix = f"{trigger_word.strip()}, " if caption_prefix_enabled(trigger_enabled) and trigger_word.strip() else ""
+    marker = path / ".anima_te_cache_trigger.json"
+    previous = ""
+    try:
+        previous = json.loads(marker.read_text(encoding="utf-8")).get("caption_prefix", "")
+    except Exception:
+        previous = ""
+    log_line = None
+    if prefix != previous:
+        deleted = failed = 0
+        for cache in path.glob("*_anima_te.npz"):
+            try:
+                cache.unlink()
+                deleted += 1
+            except OSError:
+                failed += 1
+        log_line = f"🧹 Trigger condition changed: deleted {deleted} stale TE cache file(s); they will be rebuilt"
+        if failed:
+            log_line += f" ({failed} could not be deleted; remove *_anima_te.npz manually)"
+    try:
+        marker.write_text(json.dumps({"caption_prefix": prefix}), encoding="utf-8")
+    except OSError:
+        if log_line is None:
+            log_line = "⚠️ Could not write .anima_te_cache_trigger.json in the dataset folder; delete *_anima_te.npz manually when toggling Trigger Word"
+    return log_line
+
+def create_dataset_toml(project_name, dataset_path, trigger_word, base_res, max_bucket, out_dir, max_steps, batch_size, grad_acc, trigger_enabled=False):
+    """Build the dataset TOML, with optional per-image weights.
+
+    Images whose filename starts with w2_..w5_ (e.g. w3_img01.png with
+    w3_img01.txt) are trained that many times as often
+    as unmarked images, via separate subsets with scaled num_repeats.
+    Marked images are staged into weighted_dataset/wN folders under the
+    project output dir as hardlinks (copies if hardlinking fails), so the
+    original dataset folder is untouched. Returns (config_path, log_line).
+    """
     config_path = out_dir / f"{project_name}_dataset.toml"
-    prefix = f"{trigger_word.strip()}, " if trigger_word.strip() else None
+    # Legacy behavior (bundled sd-scripts 0.10.5): caption_prefix was not
+    # applied to cached text encoder outputs, so the trigger word did not
+    # enter training captions. Keep that by not passing caption_prefix at
+    # all, unless ANIMA_APPLY_CAPTION_PREFIX=1 opts into the fixed
+    # upstream behavior. See caption_prefix_enabled().
+    if caption_prefix_enabled(trigger_enabled) and trigger_word.strip():
+        prefix = f"{trigger_word.strip()}, "
+    else:
+        prefix = None
 
     path = Path(dataset_path)
     valid_exts = {'.png', '.jpg', '.jpeg', '.webp', '.bmp'}
-    num_images = len([f for f in path.glob('*') if f.is_file() and f.suffix.lower() in valid_exts])
+    images = sorted(f for f in path.glob('*') if f.is_file() and f.suffix.lower() in valid_exts)
 
-    if num_images == 0: num_images = 1
+    groups = {}
+    auto_images = []
+    for img in images:
+        if img.stem.startswith("wA_"):
+            auto_images.append(img)
+            continue
+        m = re.search(r"^w([2-5])_", img.stem)
+        weight = int(m.group(1)) if m else 1
+        groups.setdefault(weight, []).append(img)
 
+    auto_log = None
+    if auto_images:
+        # wA_ images get a weight that makes them ~8% of total training
+        # exposure: w = p * other_weighted / ((1 - p) * M), clamped 1..10.
+        try:
+            target = float(os.environ.get("ANIMA_WEIGHT_TARGET_PCT", "8")) / 100.0
+        except ValueError:
+            target = 0.08
+        target = min(max(target, 0.01), 0.5)
+        other_weighted = sum(w * len(imgs) for w, imgs in groups.items())
+        raw = target * other_weighted / ((1 - target) * len(auto_images)) if other_weighted else 1
+        auto_weight = max(1, min(10, round(raw)))
+        groups.setdefault(auto_weight, []).extend(auto_images)
+        share = auto_weight * len(auto_images) / (other_weighted + auto_weight * len(auto_images)) * 100
+        auto_log = f"wA_ x{len(auto_images)} -> weight {auto_weight} (~{share:.1f}% of training)"
+
+    weighted_count = sum(w * len(imgs) for w, imgs in groups.items()) or 1
     effective_batch = int(batch_size) * int(grad_acc)
-    calculated_repeats = (int(max_steps) * effective_batch) / num_images
-    final_repeats = max(1, math.ceil(calculated_repeats))
+    base_repeats = max(1, math.ceil((int(max_steps) * effective_batch) / weighted_count))
+
+    def subset(image_dir, repeats):
+        return {
+            "image_dir": Path(image_dir).resolve().as_posix(),
+            "caption_extension": ".txt",
+            "num_repeats": repeats,
+            "caption_prefix": prefix,
+            "keep_tokens": 1,
+            "caption_dropout_rate": 0.05,
+        }
+
+    log_line = None
+    if len(groups) == 1 and 1 in groups:
+        subsets = [subset(dataset_path, base_repeats)]
+        if auto_log:
+            log_line = f"⚖️ {auto_log} (already at target share, no boost needed)"
+    else:
+        staging_root = out_dir.parent / "weighted_dataset"
+        subsets = []
+        for weight in sorted(groups):
+            stage_dir = staging_root / f"w{weight}"
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            wanted = set()
+            for img in groups[weight]:
+                for src in [img, img.with_suffix(".txt"),
+                            img.with_name(img.stem + "_anima.npz"),
+                            img.with_name(img.stem + "_anima_te.npz")]:
+                    if src.is_file():
+                        _link_or_copy(src, stage_dir / src.name)
+                        wanted.add(src.name)
+            for stale in stage_dir.iterdir():
+                if stale.is_file() and stale.name not in wanted:
+                    stale.unlink()
+            subsets.append(subset(stage_dir, base_repeats * weight))
+        summary = ", ".join(f"w{w}: {len(groups[w])} images" for w in sorted(groups))
+        log_line = f"⚖️ Weighted dataset ({summary}); repeats scale with weight, total steps unchanged"
+        if auto_log:
+            log_line += f" | {auto_log}"
 
     dataset_config = {
         "general": {
-            "enable_bucket": True, 
-            "min_bucket_reso": 256, 
-            "max_bucket_reso": max_bucket, 
-            "bucket_reso_steps": 64, 
+            "enable_bucket": True,
+            "min_bucket_reso": 256,
+            "max_bucket_reso": max_bucket,
+            "bucket_reso_steps": 64,
             "bucket_no_upscale": True
         },
         "datasets": [{
-            "resolution": base_res, 
-            "subsets": [{
-                "image_dir": Path(dataset_path).resolve().as_posix(), 
-                "caption_extension": ".txt", 
-                "num_repeats": final_repeats,
-                "caption_prefix": prefix, 
-                "keep_tokens": 1, 
-                "caption_dropout_rate": 0.05
-            }]
+            "resolution": base_res,
+            "subsets": subsets
         }]
     }
-    with open(config_path, "w", encoding="utf-8") as f: 
+    with open(config_path, "w", encoding="utf-8") as f:
         toml.dump(dataset_config, f)
-    return str(config_path)
+    return str(config_path), log_line
 
-def create_training_toml(project_name, config_save_dir, actual_output_dir, rank, lr, optimizer, max_steps, save_steps, sample_steps, models, prompt_path, train_seed, batch_size, grad_acc):
+
+def create_training_toml(project_name, config_save_dir, actual_output_dir, rank, lr, optimizer, max_steps, save_steps, sample_steps, models, prompt_path, train_seed, batch_size, grad_acc, gc_skip_blocks=0, torch_compile=False):
     config_path = config_save_dir / f"{project_name}_training.toml"
 
     network_rank = int(rank)
@@ -304,6 +622,14 @@ def create_training_toml(project_name, config_save_dir, actual_output_dir, rank,
         "network_alpha": network_alpha,
         "network_train_unet_only": HIDDEN_SETTINGS["network_train_unet_only"],
         "gradient_checkpointing": HIDDEN_SETTINGS["gradient_checkpointing"],
+        # Partial gradient checkpointing (upstream sd-scripts >= 0.13.0):
+        # keep activations of the last N blocks instead of recomputing them.
+        # N is estimated conservatively in estimate_gc_skip_blocks().
+        "gradient_checkpointing_skip_blocks": int(gc_skip_blocks),
+        # TF32 for FP32 matmuls (upstream sd-scripts). VRAM-neutral; numerics
+        # are not bit-identical to full FP32, but the difference is at
+        # rounding-error level for the parts that still run in FP32.
+        "cuda_allow_tf32": True,
         "max_grad_norm": 1.0,
         "learning_rate": float(lr),
         "optimizer_type": optimizer,
@@ -328,8 +654,14 @@ def create_training_toml(project_name, config_save_dir, actual_output_dir, rank,
         "save_model_as": "safetensors",
         "save_precision": "bf16",
         "max_data_loader_n_workers": HIDDEN_SETTINGS["max_data_loader_n_workers"],
-        "vae_chunk_size": 32,
-        "vae_disable_cache": True,
+        # Image-only 2D Qwen-Image VAE (upstream sd-scripts): roughly 2x
+        # faster encode/decode at about 1/3 of the peak VRAM, with latents
+        # numerically equivalent to the 3D VAE for single images.
+        # vae_chunk_size / vae_disable_cache are intentionally no longer
+        # set: with the 2D VAE the chunk size has little further effect on
+        # the memory peak and vae_disable_cache is a no-op (there is no
+        # temporal cache), per the upstream Anima training documentation.
+        "qwen_image_vae_2d": True,
         "seed": int(train_seed),
     }
 
@@ -340,6 +672,16 @@ def create_training_toml(project_name, config_save_dir, actual_output_dir, rank,
         training_config["sample_every_n_steps"] = int(sample_steps)
     if int(save_steps) > 0:
         training_config["save_every_n_steps"] = int(save_steps)
+    if torch_compile:
+        # Per-block torch.compile (upstream sd-scripts, Anima only).
+        # compile_dynamic is intentionally not set: "true" would require
+        # the MSVC C++ compiler on Windows, and bucket-shape
+        # recompilation in the first epoch is acceptable instead.
+        training_config.update({
+            "compile": True,
+            "compile_mode": "default",
+            "compile_cache_size_limit": 32,
+        })
     training_config["sample_prompts"] = Path(prompt_path).resolve().as_posix()
     with open(config_path, "w", encoding="utf-8") as f: toml.dump(training_config, f)
     return str(config_path)
@@ -957,7 +1299,103 @@ def _shutdown_training_session():
 # TRAINING FUNCTIONS
 # ==========================================
 
-def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, optimizer, t_steps, save_steps, sample_steps, pos, neg, w, h, s_steps_gen, s_cfg, s_seed, train_seed, batch_size, grad_acc):
+def auto_ema_save_steps(total_steps):
+    """Save interval targeting ~30 checkpoints for Post-Hoc EMA."""
+    try:
+        total = int(total_steps)
+    except (TypeError, ValueError):
+        total = 0
+    raw = total / 30 if total > 0 else 150
+    nice = [25, 50, 75, 100, 125, 150, 200, 250, 300, 400, 500]
+    best = min(nice, key=lambda v: abs(v - raw))
+    return max(50, min(500, best))
+
+
+def ema_ui_update(enabled, total_steps, manual_save_steps):
+    """Sync Save/sigma fields with the Post-Hoc EMA checkbox."""
+    if enabled:
+        return (
+            gr.update(value=auto_ema_save_steps(total_steps), interactive=False),
+            gr.update(interactive=True),
+            manual_save_steps,
+        )
+    return (
+        gr.update(value=int(manual_save_steps or 300), interactive=True),
+        gr.update(interactive=False),
+        manual_save_steps,
+    )
+
+
+def run_post_hoc_ema(project_out_dir, project_name, sigma_rel=0.2):
+    """Merge all checkpoints of a finished run with Post-Hoc EMA.
+
+    Runs automatically after a successful training (single or queue job).
+    Set ANIMA_POST_HOC_EMA=0 to disable. Returns a log line.
+    """
+    if os.environ.get("ANIMA_POST_HOC_EMA", "1") == "0":
+        return None, None
+    tool = TRAIN_DIR / "networks" / "lora_post_hoc_ema.py"
+    if not tool.is_file():
+        return "⚠️ Post-Hoc EMA skipped: lora_post_hoc_ema.py not found (sd-scripts v0.13.1 required).", None
+    ckpts = [f for f in project_out_dir.glob("*.safetensors")
+             if not re.search(r"_ema(_latest)?(_s\d+)?$", f.stem)]
+    ckpts.sort(key=lambda f: f.stat().st_mtime)
+    step_ckpts = [f for f in ckpts if re.search(r"-step\d+$", f.stem)]
+    if len(step_ckpts) >= 2:
+        ckpts = step_ckpts  # bare final file duplicates the last step
+    if len(ckpts) < 2:
+        return f"⚠️ Post-Hoc EMA skipped: only {len(ckpts)} checkpoint(s) found.", None
+    out = project_out_dir / f"{project_name}_ema_s{int(round(float(sigma_rel) * 100)):03d}.safetensors"
+    cmd = [str(PORTABLE_PYTHON.resolve()), str(tool.resolve())] + [str(f.resolve()) for f in ckpts] + [
+        "--output_file", str(out.resolve()), "--sigma_rel", str(sigma_rel), "--no_sort",
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800)
+    except Exception as e:
+        return f"⚠️ Post-Hoc EMA failed to run: {e}", None
+    if result.returncode != 0:
+        tail = (result.stderr or result.stdout or "").strip().splitlines()[-3:]
+        return "⚠️ Post-Hoc EMA failed: " + " / ".join(tail), None
+    return f"🧬 Post-Hoc EMA (sigma_rel={sigma_rel}) merged {len(ckpts)} checkpoints -> {out.name}", out
+
+
+
+def auto_steps_value(dataset_path, train_purpose, batch_size, grad_acc):
+    """Auto steps from dataset image count; None if not computable."""
+    if not dataset_path or not os.path.exists(dataset_path):
+        return None
+    exts = {'.png', '.jpg', '.jpeg', '.webp', '.bmp'}
+    files = [f for f in Path(dataset_path).glob('*')
+             if f.is_file() and f.suffix.lower() in exts]
+    if not files:
+        return None
+    # Weighted count: w2_-w5_ prefixes count as their weight; wA_ gets
+    # the same auto weight create_dataset_toml assigns (~8% exposure).
+    groups, auto_n = {}, 0
+    for f in files:
+        if f.stem.startswith("wA_"):
+            auto_n += 1
+            continue
+        m = re.match(r"w([2-5])_", f.stem)
+        w = int(m.group(1)) if m else 1
+        groups[w] = groups.get(w, 0) + 1
+    count = sum(w * n for w, n in groups.items())
+    if auto_n:
+        try:
+            target = float(os.environ.get("ANIMA_WEIGHT_TARGET_PCT", "8")) / 100
+        except ValueError:
+            target = 0.08
+        target = min(0.5, max(0.01, target))
+        raw = target * count / ((1 - target) * auto_n) if count else 1
+        count += max(1, min(10, round(raw))) * auto_n
+    eff = max(1, int(batch_size or 1) * int(grad_acc or 1))
+    ep, lo, hi = {'Style(ep=8)': (8, 2700, None),
+                  'Chara(ep=14)': (14, 1500, 4500),
+                  'Costume(ep=10)': (10, 1500, 4000),
+                  'Pose(ep=10)': (10, 1500, 4000)}.get(train_purpose, (8, 2700, None))
+    raw = round(count * ep / eff / 50) * 50
+    return int(max(lo, raw if hi is None else min(hi, raw)))
+def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, optimizer, t_steps, save_steps, sample_steps, pos, neg, w, h, s_steps_gen, s_cfg, s_seed, train_seed, batch_size, grad_acc, ema_enabled=True, ema_sigma_rel=0.2, trigger_enabled=False, auto_enabled=False, train_purpose="Style(ep=8)"):
     global TRAIN_SESSION
 
     # Re-attach FIRST: the page may have been reloaded while a run is going on, and
@@ -979,6 +1417,20 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
         text, images = session.snapshot()
         yield text, images
         return
+
+    if auto_enabled:
+        _auto = auto_steps_value(dataset_path, train_purpose, batch_size, grad_acc)
+        if _auto:
+            t_steps = _auto
+    if ema_enabled:
+        try:
+            ema_sigma_rel = float(ema_sigma_rel)
+        except (TypeError, ValueError):
+            ema_sigma_rel = -1
+        if not (0.01 <= ema_sigma_rel <= 1.0):
+            yield "❌ sigma_rel must be between 0.01 and 1.0.", gr.update()
+            return
+        save_steps = auto_ema_save_steps(t_steps)
 
     model_errors = []
     if not dit_p or not os.path.isfile(dit_p): model_errors.append(f"❌ DiT file not found: {dit_p}")
@@ -1066,9 +1518,27 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
     log_lines.append(f"📐 Auto-Resolution Set: Base {base_res}px, Max Bucket {max_bucket}px")
 
     models = {"dit_path": dit_p, "qwen_path": qwen_p, "vae_path": vae_p}
-    prompt_path = create_sample_prompts(project_name, trigger_word, pos, neg, w, h, s_steps_gen, s_cfg, s_seed, project_configs_dir)
-    dataset_toml = create_dataset_toml(project_name, dataset_path, trigger_word, base_res, max_bucket, project_configs_dir, t_steps, batch_size, grad_acc)
-    training_toml = create_training_toml(project_name, project_configs_dir, project_out_dir, rank, lr, optimizer, t_steps, save_steps, sample_steps, models, prompt_path, train_seed, batch_size, grad_acc)
+    prompt_path = create_sample_prompts(project_name, trigger_word, pos, neg, w, h, s_steps_gen, s_cfg, s_seed, project_configs_dir, trigger_enabled)
+    te_cache_log = invalidate_stale_te_cache(dataset_path, trigger_word, trigger_enabled)
+    if te_cache_log:
+        log_lines.append(te_cache_log)
+    dataset_toml, weight_log = create_dataset_toml(project_name, dataset_path, trigger_word, base_res, max_bucket, project_configs_dir, t_steps, batch_size, grad_acc, trigger_enabled)
+    if weight_log:
+        log_lines.append(weight_log)
+    if caption_prefix_enabled(trigger_enabled):
+        log_lines.append("🏷️ Trigger ON: trigger word is prepended to training captions and preview/EMA prompts")
+    else:
+        log_lines.append("🏷️ Trigger OFF: project name only; not prepended to training captions or preview/EMA prompts")
+    gc_skip_blocks, gc_extra_gb, gc_source = estimate_gc_skip_blocks(base_res, batch_size, dit_path=dit_p)
+    log_lines.append(f"🧱 {dit_model_label(dit_p)}")
+    log_lines.append(
+        f"⚡ Partial gradient checkpointing: skip_blocks={gc_skip_blocks} ({gc_source}), "
+        f"estimated extra VRAM ~{gc_extra_gb:.2f}GB"
+    )
+    torch_compile, compile_log = resolve_torch_compile()
+    if compile_log:
+        log_lines.append(compile_log)
+    training_toml = create_training_toml(project_name, project_configs_dir, project_out_dir, rank, lr, optimizer, t_steps, save_steps, sample_steps, models, prompt_path, train_seed, batch_size, grad_acc, gc_skip_blocks=gc_skip_blocks, torch_compile=torch_compile)
 
     cmd = [
         str(PORTABLE_PYTHON.resolve()), "-m", "accelerate.commands.launch", "--num_processes=1", "--mixed_precision=bf16", "--dynamo_backend=no",
@@ -1079,6 +1549,7 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
 
     env = os.environ.copy()
     env["PYTHONPATH"] = str(TRAIN_DIR.resolve()) + os.pathsep + env.get("PYTHONPATH", "")
+    env.pop("PYTHONSAFEPATH", None)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONWARNINGS"] = "ignore"
     env["PYTHONUNBUFFERED"] = "1"
@@ -1117,6 +1588,17 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
         pass  # stop() already logged the message
     elif returncode == 0:
         session.log("✅ Training finished. LoRA saved to the checkpoint folder.")
+        ema_log, ema_path = (run_post_hoc_ema(project_out_dir, project_name, sigma_rel=ema_sigma_rel)
+                             if ema_enabled else (None, None))
+        if ema_log:
+            session.log(ema_log)
+        if ema_path is not None:
+            gen_log = run_ema_test_generation(
+                ema_path, project_name, trigger_word, pos, neg, w, h,
+                s_steps_gen, s_cfg, s_seed, models, sample_dir, trigger_enabled,
+            )
+            if gen_log:
+                session.log(gen_log)
     else:
         session.log(
             f"❌ Training process exited with code {returncode}. Check the log above "
@@ -1124,6 +1606,198 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
         )
     text, images = session.snapshot()
     yield text, images
+
+
+def run_ema_test_generation(ema_path, project_name, trigger_word, pos, neg, w, h, steps_gen, cfg, seed, models, sample_dir, trigger_enabled=False):
+    """Generate one test image with the EMA LoRA, same settings as previews."""
+    if os.environ.get("ANIMA_EMA_TEST_GEN", "1") == "0":
+        return None
+    script = TRAIN_DIR / "anima_minimal_inference.py"
+    if not script.is_file():
+        return "⚠️ EMA test generation skipped: anima_minimal_inference.py not found."
+    trigger = trigger_word.strip() if trigger_enabled else ""
+    user_prompt = pos.strip().replace("\n", " ")
+    if trigger and not user_prompt.startswith(trigger):
+        actual_pos = f"{trigger}, {user_prompt}" if user_prompt else trigger
+    else:
+        actual_pos = user_prompt if user_prompt else trigger
+    sample_dir.mkdir(parents=True, exist_ok=True)
+    before = {f.name for f in sample_dir.glob("*.png")}
+    cmd = [
+        str(PORTABLE_PYTHON.resolve()), str(script.resolve()),
+        "--dit", str(Path(models["dit_path"]).resolve()),
+        "--text_encoder", str(Path(models["qwen_path"]).resolve()),
+        "--vae", str(Path(models["vae_path"]).resolve()),
+        "--lora_weight", str(ema_path.resolve()),
+        "--lora_multiplier", "1.0",
+        "--prompt", actual_pos,
+        "--negative_prompt", neg.strip().replace("\n", " "),
+        "--image_size", str(int(h)), str(int(w)),
+        "--infer_steps", str(int(steps_gen)),
+        "--guidance_scale", str(float(cfg)),
+        "--flow_shift", "3.0",
+        "--seed", str(int(seed)),
+        "--attn_mode", "sdpa",
+        "--qwen_image_vae_2d",
+        "--save_path", str(sample_dir.resolve()),
+    ]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(TRAIN_DIR.resolve()) + os.pathsep + env.get("PYTHONPATH", "")
+    env.pop("PYTHONSAFEPATH", None)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["CUDA_VISIBLE_DEVICES"] = "0"
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800, env=env, cwd=str(TRAIN_DIR))
+    except Exception as e:
+        return f"⚠️ EMA test generation failed to run: {e}"
+    gen_log_path = sample_dir / "ema_test_gen.log"
+    try:
+        gen_log_path.write_text(
+            "CMD: " + " ".join(cmd) + "\n\n--- stdout ---\n" + (result.stdout or "")
+            + "\n--- stderr ---\n" + (result.stderr or ""),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+    if result.returncode != 0:
+        tail = (result.stderr or result.stdout or "").strip().splitlines()[-3:]
+        return "⚠️ EMA test generation failed: " + " / ".join(tail) + f" (full log: sample/{gen_log_path.name})"
+    new_images = [f for f in sample_dir.glob("*.png") if f.name not in before]
+    if not new_images:
+        return "⚠️ EMA test generation finished but no image was found."
+    newest = max(new_images, key=lambda f: f.stat().st_mtime)
+    target = sample_dir / f"{ema_path.stem}_seed{int(seed)}.png"
+    try:
+        newest.replace(target)
+    except Exception:
+        target = newest
+    return f"🖼️ EMA test image generated -> sample/{target.name}"
+
+
+def load_queue_file():
+    try:
+        return QUEUE_FILE.read_text(encoding="utf-8")
+    except Exception:
+        return ""
+
+
+def save_queue_file(queue_text):
+    try:
+        QUEUE_FILE.write_text(queue_text or "", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def mark_queue_line(line_index, status):
+    """Append '| complete' / '| failed' (+ timestamp) to a queue.txt line.
+
+    Written immediately after each job so an abnormal termination still
+    shows how far the queue got. Completed lines are skipped next run.
+    """
+    try:
+        lines = QUEUE_FILE.read_text(encoding="utf-8").splitlines()
+        if 0 <= line_index < len(lines):
+            stamp = time.strftime("%Y-%m-%d %H:%M")
+            lines[line_index] = lines[line_index].rstrip() + f" | {status} {stamp}"
+            QUEUE_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def append_current_to_queue(queue_text, trigger_word, dataset_path, steps,
+                            auto_enabled=False):
+    """Append the current trigger/dataset/steps as a new queue line.
+
+    With Auto on, only trigger|dataset is written (no steps), so each
+    queue job recalculates its steps from its own dataset at run time
+    instead of freezing the number shown for the current dataset.
+
+    Returns (queue update, visible state). Exact duplicate unmarked lines
+    are not appended again. The queue area is shown so the result is
+    visible immediately.
+    """
+    trigger = (trigger_word or "").strip()
+    dataset = (dataset_path or "").strip()
+    text = queue_text or ""
+    if trigger and dataset:
+        line = (f"{trigger} | {dataset}" if auto_enabled
+                else f"{trigger} | {dataset} | {int(steps)}")
+        existing = [l.strip() for l in text.splitlines()]
+        if line not in existing:
+            text = text.rstrip("\n")
+            text = f"{text}\n{line}\n" if text else f"{line}\n"
+            save_queue_file(text)
+    return gr.update(value=text, visible=True), True
+
+
+def parse_training_queue(queue_text):
+    """Parse queue lines: trigger | dataset_path [| steps] [| complete ...].
+
+    Returns (line_index, trigger, dataset, steps) for jobs not yet marked
+    complete. Lines marked '| failed' are retried.
+    """
+    jobs = []
+    for line_index, raw in enumerate((queue_text or "").splitlines()):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [part.strip() for part in line.split("|")]
+        if any(part.startswith("complete") for part in parts[2:]):
+            continue
+        if len(parts) < 2 or not parts[0] or not parts[1]:
+            raise ValueError(f"Invalid queue line (need 'trigger | dataset_path'): {line}")
+        steps = None
+        if len(parts) >= 3 and parts[2] and not parts[2].startswith(("complete", "failed")):
+            steps = int(parts[2])
+            if steps <= 0:
+                raise ValueError(f"Steps must be positive: {line}")
+        jobs.append((line_index, parts[0], parts[1], steps))
+    return jobs
+
+
+def start_queue(queue_text, *training_args):
+    """Run several datasets sequentially with the shared UI settings.
+
+    The queue is saved to queue.txt at the TrainFlow root before starting,
+    and each finished job gets '| complete <timestamp>' appended to its
+    line (failed jobs get '| failed ...' and are retried next run).
+    Completed lines are skipped, so re-running after an abnormal
+    termination resumes from the first unfinished job.
+    """
+    save_queue_file(queue_text)
+    try:
+        jobs = parse_training_queue(queue_text)
+    except ValueError as e:
+        yield f"❌ Queue error: {e}", gr.update()
+        return
+    if not jobs:
+        yield "❌ Queue is empty (or all jobs already complete). Add lines like: trigger | C:/Images/Dataset | 4500", gr.update()
+        return
+
+    results = [f"📋 Queue file: {QUEUE_FILE}"]
+    for index, (line_index, trigger, dataset, steps) in enumerate(jobs, 1):
+        args = list(training_args)
+        args[0], args[1] = trigger, dataset
+        if steps is not None:
+            args[8] = steps  # steps_input position in training_inputs
+            # An explicit steps value on the queue line wins over Auto;
+            # lines without steps recalculate per dataset when Auto is on.
+            args[25] = False  # auto_enabled_input position
+        header = f"📋 Queue {index}/{len(jobs)}: {trigger}  ({dataset})"
+        last_text = ""
+        for text, images in start_training(*args):
+            last_text = text
+            prefix = "\n".join(results + [header])
+            yield f"{prefix}\n{text}", images
+        session = TRAIN_SESSION
+        if session is not None and session.stopping:
+            results.append(f"🛑 Queue stopped during {trigger}. (line left unmarked; it will run again next time)")
+            yield "\n".join(results), gr.update()
+            return
+        failed = "❌" in last_text
+        mark_queue_line(line_index, "failed" if failed else "complete")
+        results.append(f"{'❌' if failed else '✅'} {index}/{len(jobs)} {trigger}")
+    yield "\n".join(results + ["🏁 Queue finished. Completed lines stay in queue.txt and are skipped next run; delete the '| complete ...' marks to run them again."]), gr.update()
 
 
 def stop_training():
@@ -1169,16 +1843,31 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B") as ui:
         with gr.Row():
             with gr.Column(scale=1):
                 with gr.Row():
-                    trigger_word = gr.Textbox(label="Trigger Word / Project Name", value=cs.get("trigger_word", ""), placeholder="e.g., unique_style")
-                    dataset_path = gr.Textbox(label="Dataset Path (Images + .txt)", value=cs.get("dataset_path", ""), placeholder="C:/Images/MyDataset")
+                    trigger_word = gr.Textbox(label="Project Name", value=cs.get("trigger_word", ""), placeholder="e.g., unique_style", elem_classes=["batch-field"])
+                    trigger_enabled_input = gr.Checkbox(label="Trigger Word", value=cs.get("trigger_enabled", False))
+                    dataset_path = gr.Textbox(label="Dataset Path (Images + .txt)", value=cs.get("dataset_path", ""), placeholder="C:/Images/MyDataset", elem_classes=["batch-field"])
                 with gr.Accordion("🔧 Paths to Models <- Set Once", open=False):
-                    dit_input = gr.Textbox(label="DiT", value=cs.get("dit_path", ""))
+                    dit_header = gr.HTML(dit_header_html(cs.get("dit_path", "")))
+                    dit_input = gr.Textbox(label="DiT", show_label=False, value=cs.get("dit_path", ""))
                     qwen_input = gr.Textbox(label="Qwen3", value=cs.get("qwen_path", ""))
                     vae_input = gr.Textbox(label="VAE", value=cs.get("vae_path", ""))
                 with gr.Row():
-                    start_btn = gr.Button("🚀 Start Training", variant="primary")
-                    stop_btn = gr.Button("🛑 Stop", variant="stop")
-                    folder_btn = gr.Button("📁 Checkpoint Folder", variant="secondary")
+                    start_btn = gr.Button("🚀 Start Training", variant="primary", scale=3, min_width=140)
+                    stop_btn = gr.Button("🛑 Stop", variant="stop", scale=1, min_width=70)
+                    folder_btn = gr.Button("📁 Checkpoint Folder", variant="secondary", scale=2, min_width=150)
+                with gr.Row():
+                    queue_btn = gr.Button("📋 Start Batch", variant="primary", scale=2, min_width=120, elem_classes=["batch-primary"])
+                    queue_toggle_btn = gr.Button("➕ Queue", variant="secondary", scale=1, min_width=80, elem_classes=["batch-secondary"])
+                    queue_reload_btn = gr.Button("🔄 Reload Queue", variant="secondary", scale=2, min_width=130, elem_classes=["batch-secondary"])
+                queue_visible = gr.State(False)
+                queue_input = gr.Textbox(
+                    label="Queue (queue.txt at TrainFlow root): trigger | dataset_path | steps",
+                    value=load_queue_file(),
+                    lines=5,
+                    placeholder="char_a | C:/Images/CharA | 4500\nchar_b | C:/Images/CharB",
+                    visible=False,
+                    elem_classes=["batch-field"],
+                )
             with gr.Column(scale=1):
                 with gr.Row():
                     rank_input = gr.Number(label="Network Rank", value=cs.get("network_rank", 16), precision=0)
@@ -1187,8 +1876,22 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B") as ui:
                     train_seed_val = gr.Number(value=cs.get("train_seed", 42), visible=False)
                     batch_size_input = gr.Number(label="Batch Size", value=cs.get("train_batch_size", 1), precision=0)
                 with gr.Row():
-                    steps_input = gr.Number(label="Training Steps", value=cs.get("training_steps", 2400), precision=0)
-                    save_steps_input = gr.Number(label="Save Every n Steps", value=cs.get("save_steps", 300), precision=0)
+                    steps_input = gr.Number(label="Training Steps", value=cs.get("training_steps", 2400), precision=0, elem_classes=["batch-field"])
+                    auto_enabled_input = gr.Checkbox(label="Auto", value=cs.get("auto_enabled", False))
+                    purpose_input = gr.Dropdown(choices=["Style(ep=8)", "Chara(ep=14)", "Costume(ep=10)", "Pose(ep=10)"], value=cs.get("train_purpose", "Style(ep=8)"), label="Train Purpose")
+                    with gr.Group(elem_classes=["ema-group"]):
+                        with gr.Row():
+                            ema_enabled_input = gr.Checkbox(label="Post-Hoc EMA", value=cs.get("ema_enabled", True), min_width=110)
+                            ema_sigma_input = gr.Number(label="sigma_rel", value=cs.get("ema_sigma_rel", 0.2), step=0.01, min_width=90,
+                                                         interactive=bool(cs.get("ema_enabled", True)))
+                    save_steps_input = gr.Number(
+                        label="Save Every n Steps",
+                        value=(auto_ema_save_steps(cs.get("training_steps", 2400)) if cs.get("ema_enabled", True)
+                               else cs.get("save_steps", 300)),
+                        precision=0,
+                        interactive=not bool(cs.get("ema_enabled", True)),
+                    )
+                    manual_save_steps_state = gr.State(cs.get("manual_save_steps", cs.get("save_steps", 300)))
                     sample_steps_input = gr.Number(label="Preview Every n Steps", value=cs.get("sample_steps", 300), precision=0)
                     grad_acc_input = gr.Number(label="Gradient Accumulation", value=cs.get("gradient_accumulation_steps", 1), precision=0)
 
@@ -1233,16 +1936,48 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B") as ui:
         rank_input, lr_input, optimizer_input, 
         steps_input, save_steps_input, sample_steps_input,
         pos_prompt, neg_prompt, width_input, height_input,
-        sample_steps_gen_input, sample_cfg_input, sample_seed_input, train_seed_val, batch_size_input, grad_acc_input
+        sample_steps_gen_input, sample_cfg_input, sample_seed_input, train_seed_val, batch_size_input, grad_acc_input,
+        ema_enabled_input, ema_sigma_input, trigger_enabled_input, auto_enabled_input, purpose_input
     ]
 
     all_settings_list = training_inputs + [
+        manual_save_steps_state,
         side_min_input, side_max_input, tagger_gen_thresh, tagger_char_thresh, tagger_overwrite
     ]
 
+    def _live_auto_steps(auto_on, ds, purpose, batch, grad, current):
+        if not auto_on:
+            return gr.update()
+        v = auto_steps_value(ds, purpose, batch, grad)
+        return gr.update(value=v) if v else gr.update()
+    for _comp in (auto_enabled_input, dataset_path, purpose_input,
+                  batch_size_input, grad_acc_input):
+        _comp.change(_live_auto_steps,
+                     inputs=[auto_enabled_input, dataset_path, purpose_input,
+                             batch_size_input, grad_acc_input, steps_input],
+                     outputs=steps_input)
+
     def load_state_on_refresh():
         current_settings = load_settings()
-        return [current_settings.get(k, DEFAULT_SETTINGS[k]) for k in DEFAULT_SETTINGS.keys()]
+        values = [current_settings.get(k, DEFAULT_SETTINGS[k]) for k in DEFAULT_SETTINGS.keys()]
+        keys = list(DEFAULT_SETTINGS.keys())
+        if current_settings.get("auto_enabled"):
+            # Show the Auto value for the saved dataset as it stands now,
+            # not the steps saved last session (files may have changed).
+            _auto = auto_steps_value(
+                current_settings.get("dataset_path"),
+                current_settings.get("train_purpose", "Style(ep=8)"),
+                current_settings.get("train_batch_size", 1),
+                current_settings.get("gradient_accumulation_steps", 1))
+            if _auto:
+                values[keys.index("training_steps")] = _auto
+                current_settings["training_steps"] = _auto
+        if current_settings.get("ema_enabled", True):
+            # The saved save_steps may be a pre-EMA-UI manual value; while
+            # EMA is on the field must show the auto interval.
+            values[keys.index("save_steps")] = auto_ema_save_steps(
+                current_settings.get("training_steps", 2400))
+        return values
 
     ui.load(fn=load_state_on_refresh, inputs=None, outputs=all_settings_list)    
 
@@ -1251,6 +1986,23 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B") as ui:
     
     for comp in all_settings_list: 
         comp.change(fn=auto_save_state, inputs=all_settings_list)
+
+    dit_input.change(fn=dit_header_html, inputs=[dit_input], outputs=[dit_header])
+    ema_enabled_input.change(
+        fn=ema_ui_update,
+        inputs=[ema_enabled_input, steps_input, manual_save_steps_state],
+        outputs=[save_steps_input, ema_sigma_input, manual_save_steps_state],
+    )
+    steps_input.change(
+        fn=ema_ui_update,
+        inputs=[ema_enabled_input, steps_input, manual_save_steps_state],
+        outputs=[save_steps_input, ema_sigma_input, manual_save_steps_state],
+    )
+    save_steps_input.change(
+        fn=lambda enabled, value, manual: value if not enabled else manual,
+        inputs=[ema_enabled_input, save_steps_input, manual_save_steps_state],
+        outputs=[manual_save_steps_state],
+    )
 
     crop_btn.click(
         fn=run_smart_crop_ui,
@@ -1271,6 +2023,15 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B") as ui:
     )
     
     start_btn.click(fn=start_training, inputs=training_inputs, outputs=[output_log, preview_gallery])
+    queue_btn.click(fn=start_queue, inputs=[queue_input] + training_inputs, outputs=[output_log, preview_gallery])
+    queue_input.change(fn=save_queue_file, inputs=[queue_input], outputs=None)
+    queue_reload_btn.click(fn=load_queue_file, inputs=None, outputs=[queue_input])
+    queue_toggle_btn.click(
+        fn=append_current_to_queue,
+        inputs=[queue_input, trigger_word, dataset_path, steps_input,
+                auto_enabled_input],
+        outputs=[queue_input, queue_visible],
+    )
     stop_btn.click(fn=stop_training, outputs=output_log)
     folder_btn.click(fn=open_output_folder, inputs=[trigger_word], outputs=output_log)
 
