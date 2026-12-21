@@ -536,6 +536,12 @@ def show_pair():
             STATE.update(pairs=pairs, idx=0, phase=phase)
             STATE["total"] = len(pairs)
         else:
+            wins, matches = tally(STATE["proj"]) if STATE.get("proj") else ({}, {})
+            if not matches:
+                return (None, None,
+                        f"{STATE['proj']}: No comparison images yet — "
+                        "generate them on the Generate tab first "
+                        "(checkpoints must exist).", "", "")
             if (STATE.get("proj") and not STATE.get("summary_done")
                     and not STATE.get("phase3_only")):
                 STATE["summary_done"] = True
