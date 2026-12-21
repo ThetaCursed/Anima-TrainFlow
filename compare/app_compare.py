@@ -39,6 +39,16 @@ def project_choices():
         out.append((name if has_ckpt else f"{name} (no checkpoints)", name))
     return out
 
+def blind_choices():
+    """Projects that actually have comparison images (compare/<Project>),
+    for the Blind Test tab. Generate lists training/output instead."""
+    if not COMPARE.exists(): return []
+    out = []
+    for p in sorted(COMPARE.iterdir()):
+        if p.is_dir() and any(p.glob("*/*.png")):
+            out.append(p.name)
+    return out
+
 def parse_log(proj):
     """Return list of (step, d, max_norm) from train.log progress lines."""
     log = OUTPUT / proj / "train.log"
@@ -713,7 +723,8 @@ with gr.Blocks(title="Anima Trainflow Compare", fill_width=True) as ui:
         cfg_table.change(lambda sel, tbl: plan_summary(sel, tbl), inputs=[proj_check, cfg_table], outputs=plan_text)
         gen_btn.click(generate_with_progress, inputs=proj_check, outputs=gen_log)
     with gr.Tab("Blind Test"):
-        proj_dd = gr.Dropdown(choices=project_choices(), label="Project")
+        proj_dd = gr.Dropdown(choices=blind_choices(), label="Project")
+        refresh_btn2 = gr.Button("Refresh Projects")
         start_btn = gr.Button("Start / Resume Test", variant="primary")
         status = gr.Markdown()
         with gr.Row():
@@ -758,10 +769,13 @@ with gr.Blocks(title="Anima Trainflow Compare", fill_width=True) as ui:
         def refresh_projects(sel, dd):
             ch = project_choices()
             names = [v for _, v in ch]
+            blind = blind_choices()
             return (gr.update(choices=ch, value=[s for s in (sel or []) if s in names]),
-                    gr.update(choices=ch, value=dd if dd in names else None))
+                    gr.update(choices=blind, value=dd if dd in blind else None))
         refresh_btn.click(refresh_projects, inputs=[proj_check, proj_dd],
                           outputs=[proj_check, proj_dd])
+        refresh_btn2.click(refresh_projects, inputs=[proj_check, proj_dd],
+                           outputs=[proj_check, proj_dd])
 
 if __name__ == "__main__":
     # Remote access (e.g. phone via Tailscale) is opt-in only, shared
