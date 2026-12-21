@@ -1,5 +1,5 @@
 """Anima Trainflow Compare - separate app, does not modify TrainFlow."""
-import csv, html, itertools, json, os, random, re, shutil, subprocess, sys, uuid
+import csv, html, itertools, json, os, random, re, shutil, subprocess, sys, threading, uuid
 from datetime import datetime
 from pathlib import Path
 import gradio as gr
@@ -12,6 +12,7 @@ COMPARE = ROOT / "compare"
 SETTINGS = ROOT / "training" / "settings.json"
 CONFIG_TXT = ROOT / "compare_settings.txt"       # tab-separated, one setting per line
 RESULTS = COMPARE / "results.jsonl"
+PROGRESS_FILE = COMPARE / "generation_progress.txt"
 # Current candidate definition (2026-12-19): norm30-95 in 5% steps + final
 # (15 candidates) generated; judging is two-phase (coarse all-pairs, then
 # the winner's +-5/+-10 neighbourhood). d-plateau is NOT a candidate and
@@ -29,6 +30,14 @@ def load_settings():
 def projects():
     if not OUTPUT.exists(): return []
     return sorted(p.name for p in OUTPUT.iterdir() if p.is_dir())
+
+def project_choices():
+    """(label, value) pairs; projects without checkpoints are marked."""
+    out = []
+    for name in projects():
+        has_ckpt = any((OUTPUT / name).glob("*.safetensors"))
+        out.append((name if has_ckpt else f"{name} (no checkpoints)", name))
+    return out
 
 def parse_log(proj):
     """Return list of (step, d, max_norm) from train.log progress lines."""
@@ -106,7 +115,7 @@ def read_config():
         })
     return rows
 
-def generate(selected):
+def _generate(selected):
     s = load_settings(); cfgs = read_config()
     if not cfgs: yield "compare_settings.txt is empty"; return
     if not selected: yield "No project selected"; return
@@ -182,6 +191,62 @@ def generate(selected):
             done += 1
             yield f"{done}/{total} {proj} {i:03d} {label} {'OK' if dest.exists() else 'FAIL: ' + r.stderr[-300:]}"
     yield f"Generation complete {total}枚"
+
+# One generation at a time, across tabs and devices (PC + phone via
+# remote access): a second Start while one is running must not load a
+# second model on the same GPU or fight over the same output files.
+_generation_lock = threading.Lock()
+_ALREADY_RUNNING = ("Generation already running; not starting a second one. "
+                    "Progress is shown above and survives a browser reload.")
+
+def generate(selected):
+    """Locked entry point (e.g. top4-EMA image generation)."""
+    if not _generation_lock.acquire(blocking=False):
+        yield _ALREADY_RUNNING
+        return
+    try:
+        yield from _generate(selected)
+    finally:
+        _generation_lock.release()
+
+_progress_lines = []
+def _write_progress():
+    try:
+        COMPARE.mkdir(exist_ok=True)
+        tmp = PROGRESS_FILE.with_suffix(".tmp")
+        tmp.write_text("\n".join(_progress_lines), encoding="utf-8")
+        tmp.replace(PROGRESS_FILE)  # atomic: polling never sees a partial file
+    except Exception:
+        pass
+
+def generate_with_progress(selected):
+    """Persist progress to a file so a browser reload can pick it up
+    again via the polling timer; the last lines are kept, not just the
+    current one. A second Start while running keeps the running
+    progress instead of resetting it."""
+    global _progress_lines
+    if not _generation_lock.acquire(blocking=False):
+        yield (read_progress() + "\n" + _ALREADY_RUNNING).strip()
+        return
+    try:
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _progress_lines = [f"[{stamp}] generation started"]
+        _write_progress()
+        yield "\n".join(_progress_lines)
+        for line in _generate(selected):
+            _progress_lines = _progress_lines + [line]
+            if len(_progress_lines) > 50:  # keep the start-time header
+                _progress_lines = [_progress_lines[0]] + _progress_lines[-49:]
+            _write_progress()
+            yield "\n".join(_progress_lines)
+    finally:
+        _generation_lock.release()
+
+def read_progress():
+    try:
+        return PROGRESS_FILE.read_text(encoding="utf-8")
+    except Exception:
+        return ""
 
 def judged_keys():
     keys = set()
@@ -630,7 +695,8 @@ HEAD = """<style>
 with gr.Blocks(title="Anima Trainflow Compare", fill_width=True) as ui:
     gr.Markdown("# Anima Trainflow Compare")
     with gr.Tab("Generate"):
-        proj_check = gr.CheckboxGroup(choices=projects(), label="Project", show_select_all=True)
+        proj_check = gr.CheckboxGroup(choices=project_choices(), label="Project", show_select_all=True)
+        refresh_btn = gr.Button("Refresh Projects")
         cfg_table = gr.Dataframe(
             headers=["prompt", "negative", "width", "height", "steps", "cfg", "seed"],
             value=config_rows(), interactive=True, label="Generation Settings (tab-separated file)",
@@ -639,13 +705,15 @@ with gr.Blocks(title="Anima Trainflow Compare", fill_width=True) as ui:
             save_cfg_btn = gr.Button("Save Settings")
             plan_text = gr.Markdown(plan_summary([], config_rows()))
         gen_btn = gr.Button("Start Generation", variant="primary")
-        gen_log = gr.Textbox(label="Progress", lines=10)
+        gen_log = gr.Textbox(label="Progress", lines=10, value=read_progress())
+        progress_timer = gr.Timer(2)
+        progress_timer.tick(read_progress, outputs=gen_log)
         save_cfg_btn.click(save_config, inputs=cfg_table, outputs=plan_text)
         proj_check.change(lambda sel, tbl: plan_summary(sel, tbl), inputs=[proj_check, cfg_table], outputs=plan_text)
         cfg_table.change(lambda sel, tbl: plan_summary(sel, tbl), inputs=[proj_check, cfg_table], outputs=plan_text)
-        gen_btn.click(generate, inputs=proj_check, outputs=gen_log)
+        gen_btn.click(generate_with_progress, inputs=proj_check, outputs=gen_log)
     with gr.Tab("Blind Test"):
-        proj_dd = gr.Dropdown(choices=projects(), label="Project")
+        proj_dd = gr.Dropdown(choices=project_choices(), label="Project")
         start_btn = gr.Button("Start / Resume Test", variant="primary")
         status = gr.Markdown()
         with gr.Row():
@@ -687,6 +755,13 @@ with gr.Blocks(title="Anima Trainflow Compare", fill_width=True) as ui:
                       outputs=[result_panel, result_path])
         ema_cmp_btn.click(lambda proj: start_test(proj, phase3_only=True),
                           inputs=proj_dd, outputs=outputs)
+        def refresh_projects(sel, dd):
+            ch = project_choices()
+            names = [v for _, v in ch]
+            return (gr.update(choices=ch, value=[s for s in (sel or []) if s in names]),
+                    gr.update(choices=ch, value=dd if dd in names else None))
+        refresh_btn.click(refresh_projects, inputs=[proj_check, proj_dd],
+                          outputs=[proj_check, proj_dd])
 
 if __name__ == "__main__":
     # Remote access (e.g. phone via Tailscale) is opt-in only, shared
