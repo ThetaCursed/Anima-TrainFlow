@@ -630,7 +630,7 @@ HEAD = """<style>
 with gr.Blocks(title="Anima Trainflow Compare", fill_width=True) as ui:
     gr.Markdown("# Anima Trainflow Compare")
     with gr.Tab("Generate"):
-        proj_check = gr.CheckboxGroup(choices=projects(), label="Project")
+        proj_check = gr.CheckboxGroup(choices=projects(), label="Project", show_select_all=True)
         cfg_table = gr.Dataframe(
             headers=["prompt", "negative", "width", "height", "steps", "cfg", "seed"],
             value=config_rows(), interactive=True, label="Generation Settings (tab-separated file)",
@@ -689,4 +689,15 @@ with gr.Blocks(title="Anima Trainflow Compare", fill_width=True) as ui:
                           inputs=proj_dd, outputs=outputs)
 
 if __name__ == "__main__":
-    ui.launch(inbrowser=True, theme=gr.themes.Soft(), css=CSS, head=HEAD)
+    # Remote access (e.g. phone via Tailscale) is opt-in only, shared
+    # with TrainFlow: set ANIMA_REMOTE_ACCESS=1 before launching.
+    # Default binds localhost only. No authentication when on.
+    if os.environ.get("ANIMA_REMOTE_ACCESS") == "1":
+        print("Remote access ON: http://0.0.0.0:7861 "
+              "(ANIMA_REMOTE_ACCESS=1, no authentication)")
+        ui.launch(inbrowser=True, theme=gr.themes.Soft(),
+                  server_name="0.0.0.0", server_port=7861,
+                  css=CSS, head=HEAD)
+    else:
+        ui.launch(inbrowser=True, theme=gr.themes.Soft(),
+                  server_port=7861, css=CSS, head=HEAD)
