@@ -1,12 +1,10 @@
-"""Anima Trainflow Compare - separate app, does not modify TrainFlow."""
-import csv, html, itertools, json, os, random, re, shutil, subprocess, sys, threading, uuid
+"""Anima TrainFlow Compare - separate app, does not modify TrainFlow."""
+import csv, html, itertools, json, os, random, re, shutil, subprocess, sys, threading, traceback, uuid
 from datetime import datetime
 from pathlib import Path
 import gradio as gr
 
-_here = Path(__file__).resolve().parent
-# Bundled under compare/ in the TrainFlow repo, or placed in the root.
-ROOT = _here.parent if (_here.parent / "training").is_dir() else _here
+ROOT = Path(__file__).resolve().parent          # place in TrainFlow root
 OUTPUT = ROOT / "training" / "output"
 COMPARE = ROOT / "compare"
 SETTINGS = ROOT / "training" / "settings.json"
@@ -145,9 +143,8 @@ def _generate(selected):
         cands = extract_candidates(proj)
         desc = ", ".join(f"{label}@{step}" if step is not None else label
                          for label, _, step in cands)
-        expected = 15 + (1 if any(l == "top4ema" for l, _, _ in cands) else 0)
-        warn = "" if len(cands) == expected else \
-            f"  WARNING: {len(cands)} candidates (expected {expected}; merged duplicates or unreadable train.log)"
+        warn = "" if len(cands) == 15 else \
+            f"  WARNING: {len(cands)} candidates (expected 15; merged duplicates or unreadable train.log)"
         yield f"{proj}: candidates = {desc}{warn}"
         obsolete = sorted({p.name for d in (COMPARE / proj).glob("*")
                            if d.is_dir() for p in d.glob("*.png")
@@ -160,47 +157,226 @@ def _generate(selected):
             for label, lora, step in cands:
                 plan.append((proj, i, cfg, label, lora, step))
     total = len(plan)
-    # Batch per candidate (LoRA): model loaded once per LoRA, settings in
-    # one --from_file run. Verified identical output to single mode.
     from collections import OrderedDict
     groups = OrderedDict()
     for item in plan:
         groups.setdefault((item[0], item[3], str(item[4])), []).append(item)
+    by_proj = OrderedDict()
     for (proj, label, lora), items in groups.items():
-        todo = []
-        for proj_, i, cfg, label_, lora_, step in items:
-            out_dir = COMPARE / proj / f"{i:03d}"; out_dir.mkdir(parents=True, exist_ok=True)
-            dest = out_dir / f"{label}.png"
-            if dest.exists():
-                done += 1; yield f"{done}/{total} skip {proj} {i:03d} {label}"
-            else:
-                todo.append((i, cfg, dest))
-        if not todo: continue
-        tmp_dir = COMPARE / proj / ".gen_tmp"; tmp_dir.mkdir(parents=True, exist_ok=True)
-        for old in tmp_dir.glob("*.png"): old.unlink()
-        lines = []
-        for i, cfg, dest in todo:
-            lines.append(f"{cfg['prompt']} --n {cfg['negative']} --w {cfg['width']} "
-                         f"--h {cfg['height']} --s {cfg['steps']} --g {cfg['cfg']} "
-                         f"--d {cfg['seed']}")
-        prompts_file = tmp_dir / "prompts.txt"
-        prompts_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        cmd = [sys.executable, str(infer),
-               "--dit", s.get("dit_path", ""), "--vae", s.get("vae_path", ""),
-               "--text_encoder", s.get("qwen_path", ""),
-               "--lora_weight", lora, "--lora_multiplier", "1.0",
-               "--flow_shift", "3.0", "--attn_mode", "sdpa",
-               "--qwen_image_vae_2d", "--from_file", str(prompts_file),
-               "--save_path", str(tmp_dir)]
-        env = dict(os.environ); env.pop("PYTHONSAFEPATH", None)
-        r = subprocess.run(cmd, capture_output=True, text=True, env=env)
-        new = sorted(tmp_dir.glob("*.png"), key=lambda p: p.stat().st_mtime)
-        for (i, cfg, dest), src in zip(todo, new):
-            src.rename(dest)
-        for i, cfg, dest in todo:
-            done += 1
-            yield f"{done}/{total} {proj} {i:03d} {label} {'OK' if dest.exists() else 'FAIL: ' + r.stderr[-300:]}"
+        by_proj.setdefault(proj, []).append((label, lora, items))
+    resident = os.environ.get("ANIMA_COMPARE_RESIDENT", "1") != "0"
+    # Per project: scan (skip existing) then generate the missing ones, so
+    # progress reads "001/002 skip -> 003 generate" project by project
+    # instead of all skips first. Resident worker (default) loads the base
+    # model once per project and swaps LoRAs by restore+re-merge,
+    # bit-identical to the per-LoRA process method. ANIMA_COMPARE_RESIDENT=0
+    # falls back to per-LoRA processes.
+    for proj, proj_groups in by_proj.items():
+        todo_groups = []
+        for label, lora, items in proj_groups:
+            todo = []
+            for proj_, i, cfg, label_, lora_, step in items:
+                out_dir = COMPARE / proj / f"{i:03d}"
+                dest = out_dir / f"{label}.png"
+                if dest.exists():
+                    done += 1; yield f"{done}/{total} skip {proj} {i:03d} {label}"
+                else:
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    todo.append((i, cfg, dest))
+            if todo:
+                todo_groups.append((proj, label, lora, todo))
+        if not todo_groups:
+            continue
+        if resident:
+            yield from _generate_resident_project(s, todo_groups, total, done)
+            done += sum(len(g[3]) for g in todo_groups)
+            continue
+        for proj_, label, lora, todo in todo_groups:
+            tmp_dir = COMPARE / proj / ".gen_tmp"; tmp_dir.mkdir(parents=True, exist_ok=True)
+            for old in tmp_dir.glob("*.png"): old.unlink()
+            lines = []
+            for i, cfg, dest in todo:
+                lines.append(f"{cfg['prompt']} --n {cfg['negative']} --w {cfg['width']} "
+                             f"--h {cfg['height']} --s {cfg['steps']} --g {cfg['cfg']} "
+                             f"--d {cfg['seed']}")
+            prompts_file = tmp_dir / "prompts.txt"
+            prompts_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            cmd = [sys.executable, str(infer),
+                   "--dit", s.get("dit_path", ""), "--vae", s.get("vae_path", ""),
+                   "--text_encoder", s.get("qwen_path", ""),
+                   "--lora_weight", lora, "--lora_multiplier", "1.0",
+                   "--flow_shift", "3.0", "--attn_mode", "sdpa",
+                   "--qwen_image_vae_2d", "--from_file", str(prompts_file),
+                   "--save_path", str(tmp_dir)]
+            env = dict(os.environ); env.pop("PYTHONSAFEPATH", None)
+            r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+            new = sorted(tmp_dir.glob("*.png"), key=lambda p: p.stat().st_mtime)
+            for (i, cfg, dest), src in zip(todo, new):
+                src.rename(dest)
+            for i, cfg, dest in todo:
+                done += 1
+                yield f"{done}/{total} {proj} {i:03d} {label} {'OK' if dest.exists() else 'FAIL: ' + r.stderr[-300:]}"
     yield f"Generation complete {total}枚"
+
+# ---- Resident generation worker -------------------------------------------
+# One worker process per project: base DiT/VAE/text-encoder loaded once,
+# LoRA applied by restoring snapshotted base weights and re-merging with the
+# exact bf16 math of sd-scripts library/lora_utils.py. Verified bit-identical
+# to the per-LoRA process method (compare_swap_test, 2026-12-22).
+# Set ANIMA_COMPARE_RESIDENT=0 to fall back to the per-LoRA process method.
+# The worker is a subprocess so GPU memory is released when generation ends;
+# the Gradio process itself never holds the model.
+
+def _resident_worker(job_path):
+    job = json.loads(Path(job_path).read_text(encoding="utf-8"))
+    s, groups = job["settings"], job["groups"]
+    sys.path.insert(0, str(ROOT / "training" / "sd-scripts"))
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import load_file
+    import anima_minimal_inference as mi
+
+    first_cfg = groups[0]["items"][0]["cfg"]
+    sys.argv = ["anima_minimal_inference.py",
+                "--dit", s["dit_path"], "--vae", s["vae_path"],
+                "--text_encoder", s["qwen_path"],
+                "--flow_shift", "3.0", "--attn_mode", "sdpa",
+                "--qwen_image_vae_2d", "--save_path", str(COMPARE),
+                "--prompt", first_cfg["prompt"]]
+    args = mi.parse_args()
+    args.device = "cuda"
+    gen_settings = mi.get_generation_settings(args)
+    device = gen_settings.device
+    mi.strategy_base.TokenizeStrategy.set_strategy(
+        mi.strategy_anima.AnimaTokenizeStrategy(
+            qwen3_path=args.text_encoder, t5_tokenizer_path=None,
+            qwen3_max_length=512, t5_max_length=512))
+    mi.strategy_base.TextEncodingStrategy.set_strategy(
+        mi.strategy_anima.AnimaTextEncodingStrategy())
+
+    print("Loading base model (resident)...", flush=True)
+    anima = mi.load_dit_model(args, device, gen_settings.dit_weight_dtype)
+    params = dict(anima.named_parameters())
+
+    # Union of LoRA-targeted params across all groups; snapshot base values.
+    targets = {}
+    for g in groups:
+        with safe_open(g["lora"], framework="pt") as f:
+            keys = set(f.keys())
+        for name in params:
+            if not name.endswith(".weight") or name in targets:
+                continue
+            lora_name = "lora_unet_" + name[:-len(".weight")].replace(".", "_")
+            if (lora_name + ".lora_down.weight") in keys:
+                targets[name] = lora_name
+    snapshot = {n: params[n].detach().to("cpu", copy=True) for n in targets}
+    # Cached text embeddings are only safe if no LoRA touches the LLM adapter
+    # (prepare_text_inputs runs anima._preprocess_text_embeds).
+    cache_text = not any(n.startswith("llm_adapter") for n in targets)
+
+    vae = mi.anima_train_utils.load_qwen_image_vae(args, device="cpu", disable_mmap=True)
+    vae.to(torch.bfloat16); vae.eval()
+    text_encoder = mi.load_text_encoder(args, dtype=torch.bfloat16,
+                                        device=torch.device("cpu"))
+    shared = {"text_encoder": text_encoder, "conds_cache": {}}
+    text_cache = {}
+
+    def apply_lora(sd):
+        with torch.no_grad():
+            for name, lora_name in targets.items():
+                p = params[name]
+                p.data.copy_(snapshot[name].to(p.device))
+                down_key = lora_name + ".lora_down.weight"
+                up_key = lora_name + ".lora_up.weight"
+                if down_key not in sd or up_key not in sd:
+                    continue
+                down = sd[down_key].to(p.device)
+                up = sd[up_key].to(p.device)
+                dim = down.size()[0]
+                scale = sd.get(lora_name + ".alpha", dim) / dim
+                if len(p.size()) == 2:
+                    if len(up.size()) == 4:
+                        up = up.squeeze(3).squeeze(2)
+                        down = down.squeeze(3).squeeze(2)
+                    p.data = p.data + 1.0 * (up @ down) * scale
+                elif down.size()[2:4] == (1, 1):
+                    p.data = p.data + 1.0 * (
+                        up.squeeze(3).squeeze(2) @ down.squeeze(3).squeeze(2)
+                    ).unsqueeze(2).unsqueeze(3) * scale
+                else:
+                    conved = torch.nn.functional.conv2d(
+                        down.permute(1, 0, 2, 3), up).permute(1, 0, 2, 3)
+                    p.data = p.data + 1.0 * conved * scale
+        torch.cuda.synchronize()
+
+    for g in groups:
+        sd = {k: v for k, v in load_file(g["lora"]).items()
+              if k.startswith("lora_unet_")}
+        apply_lora(sd)
+        del sd
+        for item in g["items"]:
+            cfg, dest = item["cfg"], Path(item["dest"])
+            args.prompt = cfg["prompt"]
+            args.negative_prompt = cfg["negative"]
+            args.image_size = [cfg["height"], cfg["width"]]
+            args.infer_steps = cfg["steps"]
+            args.guidance_scale = cfg["cfg"]
+            args.seed = cfg["seed"]
+            args.save_path = str(dest.parent)
+            key = (cfg["prompt"], cfg["negative"])
+            if cache_text and key in text_cache:
+                text_data = text_cache[key]
+            else:
+                shared["conds_cache"] = {}
+                context, context_null = mi.prepare_text_inputs(
+                    args, device, anima, shared)
+                text_data = {"context": context, "context_null": context_null}
+                if cache_text:
+                    text_cache[key] = text_data
+            with torch.no_grad():
+                latent = mi.generate(args, gen_settings, {"model": anima}, text_data)
+            before = set(dest.parent.glob("*.png"))
+            mi.save_output(args, vae, latent, device)
+            vae.to("cpu")
+            new = [p for p in dest.parent.glob("*.png") if p not in before]
+            if new:
+                max(new, key=lambda p: p.stat().st_mtime).replace(dest)
+            print(f"RESULT {dest} {'OK' if dest.exists() else 'FAIL'}", flush=True)
+
+def _generate_resident_project(s, groups, total, done):
+    job = {"settings": {k: s[k] for k in ("dit_path", "vae_path", "qwen_path")},
+           "groups": [{"proj": proj, "label": label, "lora": lora,
+                       "items": [{"i": i, "cfg": cfg, "dest": str(dest)}
+                                 for i, cfg, dest in todo]}
+                      for proj, label, lora, todo in groups]}
+    COMPARE.mkdir(exist_ok=True)
+    job_path = COMPARE / ".resident_job.json"
+    job_path.write_text(json.dumps(job), encoding="utf-8")
+    cmd = [sys.executable, str(Path(__file__).resolve()),
+           "--resident-worker", str(job_path)]
+    env = dict(os.environ); env.pop("PYTHONSAFEPATH", None)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, env=env)
+    meta = {}
+    for proj, label, lora, todo in groups:
+        for i, cfg, dest in todo:
+            meta[str(dest)] = (proj, i, label)
+    tail = []
+    for line in proc.stdout:
+        line = line.rstrip()
+        if line.startswith("RESULT "):
+            dest = line[len("RESULT "):].rsplit(" ", 1)[0]
+            proj, i, label = meta.get(dest, ("?", 0, "?"))
+            done += 1
+            yield f"{done}/{total} {proj} {i:03d} {label} " \
+                  f"{'OK' if Path(dest).exists() else 'FAIL'}"
+        elif line:
+            tail.append(line)
+            if "Loading base model" in line:
+                yield f"Loading base model (resident, {groups[0][0]})..."
+    proc.wait()
+    if proc.returncode != 0:
+        yield "Resident worker failed: " + " | ".join(tail[-5:])
 
 # One generation at a time, across tabs and devices (PC + phone via
 # remote access): a second Start while one is running must not load a
@@ -269,7 +445,7 @@ def judged_keys():
 
 def _pct(label):
     if label == "final": return 100
-    if label == "top4ema": return 101  # sorts after final; not a norm point
+    if label == "top4ema": return 101
     return int(label[4:])
 
 def build_pairs(proj, phase3_only=False):
@@ -289,27 +465,31 @@ def build_pairs(proj, phase3_only=False):
         coarse = [imgs[l] for l in COARSE_LABELS if l in imgs]
         for a, b in itertools.combinations(coarse, 2):
             if unjudged(setting, a.stem, b.stem): pairs.append((setting, a, b))
-    if pairs:
-        if phase3_only: return 0, []  # phase 1 not finished yet
+    if pairs and not phase3_only:
         random.shuffle(pairs)
         return 1, [(s, a, b) if random.random() < 0.5 else (s, b, a) for s, a, b in pairs]
-    # Phase 2: winner neighbourhood (+-5, +-10)
-    wins = {}
+    # Phase 2: winner neighbourhood (+-5, +-10). Winner by win RATE
+    # (same basis as summary/result ranking), not raw wins: coarse
+    # candidates are judged far more often than phase-2 neighbours.
+    # Phase-3 pairs (vs top4ema) are excluded, as in the summary.
+    wins, matches = {}, {}
     if RESULTS.exists():
         for line in RESULTS.read_text(encoding="utf-8").splitlines():
             try: r = json.loads(line)
             except Exception: continue
             if r.get("project") != proj: continue
-            # top4ema (phase 3) must not become the phase-2/3 "winner":
-            # its opponent is the phase-1/2 winner, decided without it.
             if "top4ema" in (r["a"], r["b"]): continue
+            for k in (r["a"], r["b"]):
+                matches[k] = matches.get(k, 0) + 1
             if r["result"] == "A": wins[r["a"]] = wins.get(r["a"], 0) + 1
             elif r["result"] == "B": wins[r["b"]] = wins.get(r["b"], 0) + 1
             else:
                 wins[r["a"]] = wins.get(r["a"], 0) + 0.5
                 wins[r["b"]] = wins.get(r["b"], 0) + 0.5
-    if not wins: return 0, []
-    winner = max(wins, key=wins.get); wp = _pct(winner)
+    if not matches: return 0, []
+    winner = max(matches, key=lambda k: (wins.get(k, 0) / matches[k],
+                                         wins.get(k, 0)))
+    wp = _pct(winner)
     pairs = []
     for setting, imgs in settings:
         for delta in (-10, -5, 5, 10):
@@ -318,8 +498,7 @@ def build_pairs(proj, phase3_only=False):
             label = "final" if pct == 100 else f"norm{pct}"
             if winner in imgs and label in imgs and unjudged(setting, winner, label):
                 pairs.append((setting, imgs[winner], imgs[label]))
-    if pairs:
-        if phase3_only: return 0, []  # phase 2 not finished yet
+    if pairs and not phase3_only:
         random.shuffle(pairs)
         return 2, [(s, a, b) if random.random() < 0.5 else (s, b, a) for s, a, b in pairs]
     # Phase 3: top4ema vs winner / final (only if top4ema images exist)
@@ -329,18 +508,20 @@ def build_pairs(proj, phase3_only=False):
         for other in {winner, "final"}:
             if other != "top4ema" and other in imgs and unjudged(setting, "top4ema", other):
                 pairs.append((setting, imgs["top4ema"], imgs[other]))
-    if not pairs: return 0, []
     random.shuffle(pairs)
     return 3, [(s, a, b) if random.random() < 0.5 else (s, b, a) for s, a, b in pairs]
 
-def tally(proj):
-    """(wins, matches) per label from results.jsonl for one project."""
+def tally(proj, exclude_top4ema=False):
+    """(wins, matches) per label from results.jsonl for one project.
+    exclude_top4ema drops phase-3 pairs so the main win rates stay
+    comparable with the pre-EMA result."""
     wins, matches = {}, {}
     if RESULTS.exists():
         for line in RESULTS.read_text(encoding="utf-8").splitlines():
             try: r = json.loads(line)
             except Exception: continue
             if r.get("project") != proj: continue
+            if exclude_top4ema and "top4ema" in (r["a"], r["b"]): continue
             for label in (r["a"], r["b"]):
                 matches[label] = matches.get(label, 0) + 1
             if r["result"] == "A": wins[r["a"]] = wins.get(r["a"], 0) + 1
@@ -350,14 +531,25 @@ def tally(proj):
                 wins[r["b"]] = wins.get(r["b"], 0) + 0.5
     return wins, matches
 
-STATE = {"proj": None, "pairs": [], "idx": 0, "total": 0, "phase3_only": False}
+STATE = {"proj": None, "pairs": [], "idx": 0, "total": 0}
 
 def start_test(proj, phase3_only=False):
+    try:
+        return _start_test(proj, phase3_only)
+    except Exception:
+        tb = traceback.format_exc()
+        try:
+            COMPARE.mkdir(exist_ok=True)
+            (COMPARE / "ema_error.log").write_text(tb, encoding="utf-8")
+        except Exception:
+            pass
+        return None, None, "ERROR (also saved to compare/ema_error.log):\n" + tb, "", ""
+
+def _start_test(proj, phase3_only=False):
     phase, pairs = build_pairs(proj, phase3_only=phase3_only)
     if phase == 3 and not phase3_only:
-        phase, pairs = 0, []  # Start / Resume is phase 1+2 only
-    STATE.update(proj=proj, pairs=pairs, idx=0, phase=phase,
-                 summary_done=False, phase3_only=phase3_only)
+        phase, pairs = 0, []
+    STATE.update(proj=proj, pairs=pairs, idx=0, phase=phase, summary_done=False)
     STATE["total"] = len(pairs)
     return show_pair()
 
@@ -445,7 +637,7 @@ def write_summary(proj):
     are judged far fewer times than coarse candidates, so raw wins would
     fill the top 4 with distant coarse checkpoints and the step-spread
     gate would then almost always skip the top4 EMA."""
-    wins, matches = tally(proj)
+    wins, matches = tally(proj, exclude_top4ema=True)
     n_judged = sum(matches.values()) // 2
     if not n_judged: return None
     summary_file = COMPARE / "summary.jsonl"
@@ -496,17 +688,25 @@ def result_html(proj):
     Returns (html, recommended_checkpoint_path)."""
     if not proj:
         return "<p>Select a project.</p>", ""
-    wins, matches = tally(proj)
+    wins, matches = tally(proj, exclude_top4ema=True)
     n_judged = sum(matches.values()) // 2
     if not n_judged:
         return f"<p>{html.escape(proj)}: no judgments yet.</p>", ""
     # Per-setting same counts and head-to-head records.
     same_by_setting, total_by_setting, h2h = {}, {}, {}
+    p3 = {}  # other label -> [top4ema wins, same, losses]
     if RESULTS.exists():
         for line in RESULTS.read_text(encoding="utf-8").splitlines():
             try: r = json.loads(line)
             except Exception: continue
             if r.get("project") != proj: continue
+            if "top4ema" in (r["a"], r["b"]):
+                other = r["b"] if r["a"] == "top4ema" else r["a"]
+                rec3 = p3.setdefault(other, [0, 0, 0])
+                if r["result"] == "same": rec3[1] += 1
+                elif (r["result"] == "A") == (r["a"] == "top4ema"): rec3[0] += 1
+                else: rec3[2] += 1
+                continue
             total_by_setting[r["setting"]] = total_by_setting.get(r["setting"], 0) + 1
             if r["result"] == "same":
                 same_by_setting[r["setting"]] = same_by_setting.get(r["setting"], 0) + 1
@@ -529,11 +729,14 @@ def result_html(proj):
             step, d, n = next((r for r in rows if r[1] >= dmax * 0.98), rows[-1])
             plateau = {"step": step, "d": d,
                        "norm_pct": round(n / nref * 100, 1) if nref else None}
-    complete = build_pairs(proj)[0] == 0
+    complete = not build_pairs(proj)[1]
     esc = html.escape
     out = ['<div style="max-width:900px">']
     out.append(f"<h2>{esc(proj)} — {'Result' if complete else 'Result (partial)'}</h2>")
-    out.append(f"<p>{n_judged} judgments / same {n_same} "
+    n_p3 = sum(sum(v) for v in p3.values())
+    out.append(f"<p>{n_judged} judgments"
+               + (f" (+{n_p3} top4-EMA)" if n_p3 else "")
+               + f" / same {n_same} "
                f"({n_same / n_judged * 100:.0f}%)"
                + (f" / d-plateau norm{plateau['norm_pct']}% "
                   f"(step {plateau['step']})" if plateau else "") + "</p>")
@@ -550,8 +753,13 @@ def result_html(proj):
     for label in sorted(matches, key=_pct):
         rate = wins.get(label, 0) / matches[label] * 100
         phase2 = label not in COARSE_LABELS
-        color = "#9ca3af" if label == "final" else "#f97316"
-        opacity = "0.45" if phase2 else "1"
+        # Colour deepens with win rate (pale -> deep orange), scaled to
+        # the winner, so the peak shape reads at a glance.
+        t = (rate / 100) / (win_rate / 100) if win_rate else 0
+        lo, hi = (255, 237, 213), (234, 88, 12)
+        color = "#%02x%02x%02x" % tuple(
+            round(a + (b - a) * max(0.0, min(1.0, t))) for a, b in zip(lo, hi))
+        opacity = "1"
         step = cand.get(label, (None, None))[1]
         out.append(
             "<div style='display:flex;align-items:center;gap:8px;margin:3px 0'>"
@@ -583,6 +791,46 @@ def result_html(proj):
         out.append(f"<p>{esc(winner)} head-to-head: " + " / ".join(rows_h2h) + "</p>")
     out.append("<p style='color:#6b7280'>P2 = phase 2 (only faced the phase-1 "
                "winner, few matches); read by head-to-head, not by rank.</p>")
+    if p3:
+        # Phase 3 answers one question: adopt the averaged checkpoint or
+        # keep the winner? Lead with that verdict, then the raw record.
+        w3, s3, l3 = p3.get(winner, [0, 0, 0])
+        if w3 > l3:
+            verdict, color = (f"Adopt top4ema — it beat the winner {esc(winner)} "
+                              f"head-to-head ({w3}W-{s3}same-{l3}L)."), "#16a34a"
+        elif w3 < l3:
+            verdict, color = (f"Keep the winner {esc(winner)} — top4ema lost "
+                              f"head-to-head ({w3}W-{s3}same-{l3}L)."), "#dc2626"
+        else:
+            verdict, color = (f"Even with the winner {esc(winner)} "
+                              f"({w3}W-{s3}same-{l3}L) — either is fine; "
+                              "the averaged one may be more stable."), "#6b7280"
+        bars3 = ""
+        for o, v in sorted(p3.items(), key=lambda kv: _pct(kv[0])):
+            tot3 = sum(v) or 1
+            seg = "".join(
+                f"<span style='display:block;height:100%;width:{c / tot3 * 100:.0f}%;"
+                f"background:{col}'></span>"
+                for c, col in zip(v, ("#16a34a", "#9ca3af", "#dc2626")) if c)
+            bars3 += (
+                "<div style='display:flex;align-items:center;gap:8px;margin:4px 0'>"
+                f"<span style='width:150px;text-align:right'>top4ema vs {esc(o)}</span>"
+                "<span style='flex:1;display:flex;background:#e5e7eb;"
+                f"border-radius:4px;height:16px;overflow:hidden'>{seg}</span>"
+                f"<span style='width:170px'>{v[0]}W / {v[1]} same / {v[2]}L</span></div>")
+        bars3 += ("<p style='color:#6b7280;margin:2px 0 6px'>"
+                  "<span style='color:#16a34a'>■</span> top4ema wins&nbsp; "
+                  "<span style='color:#9ca3af'>■</span> same&nbsp; "
+                  "<span style='color:#dc2626'>■</span> top4ema loses</p>")
+        out.append(
+            "<div style='border:1px solid #4b5563;border-radius:8px;"
+            "padding:10px 14px;margin:10px 0'>"
+            "<p style='font-size:1.15em;margin:0 0 6px'><b>Top4 EMA "
+            f"(phase 3):</b> <span style='color:{color}'><b>{verdict}</b>"
+            "</span></p>"
+            f"{bars3}"
+            "<p style='color:#6b7280;margin:6px 0 0'>Phase-3 pairs are not "
+            "counted in the win-rate bars above.</p></div>")
     # Warnings: settings that did not discriminate, top4-EMA outcome.
     for setting in sorted(total_by_setting):
         total = total_by_setting[setting]
@@ -602,11 +850,7 @@ def show_pair():
         # Phase 1 exhausted -> move straight into phase 2 in the same
         # session; only when build_pairs has nothing left is judging
         # complete and the summary/top4-EMA written (once).
-        phase, pairs = build_pairs(STATE["proj"],
-                                   phase3_only=STATE.get("phase3_only", False)) \
-            if STATE.get("proj") else (0, [])
-        if phase == 3 and not STATE.get("phase3_only"):
-            phase, pairs = 0, []  # never roll a Start session into phase 3
+        phase, pairs = build_pairs(STATE["proj"]) if STATE.get("proj") else (0, [])
         if pairs:
             STATE.update(pairs=pairs, idx=0, phase=phase)
             STATE["total"] = len(pairs)
@@ -617,8 +861,7 @@ def show_pair():
                         f"{STATE['proj']}: No comparison images yet — "
                         "generate them on the Generate tab first "
                         "(checkpoints must exist).", "", "")
-            if (STATE.get("proj") and not STATE.get("summary_done")
-                    and not STATE.get("phase3_only")):
+            if STATE.get("proj") and not STATE.get("summary_done"):
                 STATE["summary_done"] = True
                 try: write_summary(STATE["proj"])
                 except Exception: pass
@@ -634,6 +877,51 @@ def show_pair():
         except OSError: pass
     return (_blind_copy(a, tmp), _blind_copy(b, tmp),
             f"{STATE['proj']}  Phase {STATE.get('phase', 1)}  Setting {setting}  {STATE['idx']+1}/{STATE['total']}",
+            "", "")
+
+def reset_project(proj):
+    """Delete one project's judgments (results/summary) and its derived
+    top4ema checkpoint/images, keeping the generated candidate images.
+    A timestamped backup of results.jsonl is kept first."""
+    if not proj:
+        return None, None, "No project selected", "", ""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    removed = 0
+    if RESULTS.exists():
+        lines = RESULTS.read_text(encoding="utf-8").splitlines()
+        keep = []
+        for line in lines:
+            try: r = json.loads(line)
+            except Exception: keep.append(line); continue
+            if r.get("project") == proj: removed += 1
+            else: keep.append(line)
+        if removed:
+            (COMPARE / f"results-backup-{stamp}.jsonl").write_text(
+                "\n".join(lines) + "\n", encoding="utf-8")
+            RESULTS.write_text("\n".join(keep) + ("\n" if keep else ""),
+                               encoding="utf-8")
+    summary_file = COMPARE / "summary.jsonl"
+    if summary_file.exists():
+        keep = []
+        for line in summary_file.read_text(encoding="utf-8").splitlines():
+            try: r = json.loads(line)
+            except Exception: keep.append(line); continue
+            if r.get("project") != proj: keep.append(line)
+        summary_file.write_text("\n".join(keep) + ("\n" if keep else ""),
+                                encoding="utf-8")
+    export_csv()
+    # Derived top4ema artifacts belong to the deleted judgments.
+    for p in (OUTPUT / proj).glob(f"{proj}_top4ema.safetensors"):
+        try: p.unlink()
+        except OSError: pass
+    for p in (COMPARE / proj).glob("*/top4ema.png"):
+        try: p.unlink()
+        except OSError: pass
+    STATE.update(proj=None, pairs=[], idx=0, total=0, summary_done=False)
+    return (None, None,
+            f"{proj}: reset done ({removed} judgments deleted; "
+            f"backup results-backup-{stamp}.jsonl). "
+            "Candidate images kept — Start / Resume Test to judge again.",
             "", "")
 
 def judge(result):
@@ -688,6 +976,10 @@ def plan_summary(selected, table):
             f"= {n_proj * n_cfg * 15} images**, max {n_cfg * 14} judgments/project "
             f"({n_proj * n_cfg * 14} total)")
 
+if "--resident-worker" in sys.argv:
+    _resident_worker(sys.argv[sys.argv.index("--resident-worker") + 1])
+    sys.exit(0)
+
 CSS = ".blind-img img { width: 100% !important; height: 78vh !important; object-fit: contain !important; }"
 HEAD = """<style>
 @media (pointer: coarse) and (hover: none), (max-width: 1000px) {
@@ -702,8 +994,8 @@ HEAD = """<style>
   .blind-img img { height: 72vh !important; }
 }
 </style>"""
-with gr.Blocks(title="Anima Trainflow Compare", fill_width=True) as ui:
-    gr.Markdown("# Anima Trainflow Compare")
+with gr.Blocks(title="Anima TrainFlow Compare", fill_width=True) as ui:
+    gr.Markdown("# Anima TrainFlow Compare")
     with gr.Tab("Generate"):
         proj_check = gr.CheckboxGroup(choices=project_choices(), label="Project", show_select_all=True)
         refresh_btn = gr.Button("Refresh Projects")
@@ -725,6 +1017,8 @@ with gr.Blocks(title="Anima Trainflow Compare", fill_width=True) as ui:
     with gr.Tab("Blind Test"):
         proj_dd = gr.Dropdown(choices=blind_choices(), label="Project")
         refresh_btn2 = gr.Button("Refresh Projects")
+        reset_btn = gr.Button("Reset Results (selected project)",
+                              variant="stop")
         start_btn = gr.Button("Start / Resume Test", variant="primary")
         status = gr.Markdown()
         with gr.Row():
@@ -748,20 +1042,45 @@ with gr.Blocks(title="Anima Trainflow Compare", fill_width=True) as ui:
         result_btn.click(result_html, inputs=proj_dd,
                          outputs=[result_panel, result_path])
         def make_ema_only(proj):
-            if not proj: return "", "No project selected"
-            wins, matches = tally(proj)
-            if not matches: return "", "No judgments yet"
-            ranked = sorted(((k, wins[k] / matches[k]) for k in matches
-                             if k != "top4ema"),
-                            key=lambda kv: -kv[1])[:4]
-            result, detail = make_top4_ema(proj, ranked)
-            log = [f"top4_ema: {result} detail={detail}"]
-            if result and not str(result).startswith(("skipped", "failed")):
-                for stale in (COMPARE / proj).glob("*/top4ema.png"):
-                    stale.unlink()  # regenerate from the new checkpoint
-                for line in generate([proj]):
-                    log.append(line)
-            return "", "\n".join(log)
+            # Generator: stream each stage to the screen instead of
+            # leaving a spinner until everything finishes.
+            if not proj:
+                yield "", "No project selected"; return
+            log = []
+            def show():
+                return "", "\n".join(log)
+            try:
+                wins, matches = tally(proj)
+                if not matches:
+                    yield "", "No judgments yet"; return
+                ranked = sorted(((k, wins.get(k, 0) / matches[k]) for k in matches
+                                 if k != "top4ema"),
+                                key=lambda kv: -kv[1])[:4]
+                log.append(f"[{proj}] averaging top-4 checkpoints: "
+                           + ", ".join(k for k, _ in ranked) + " ...")
+                yield show()
+                result, detail = make_top4_ema(proj, ranked)
+                log.append(f"top4_ema: {result} detail={detail}")
+                yield show()
+                if result and not str(result).startswith(("skipped", "failed")):
+                    log.append(f"[{proj}] generating top4ema images "
+                               "(existing candidate images are skipped) ...")
+                    yield show()
+                    for line in generate([proj]):
+                        log.append(line)
+                        yield show()
+                    log.append(f"[{proj}] done. Use 'Top4 EMA Compare' "
+                               "for phase-3 judging.")
+                    yield show()
+            except Exception:
+                tb = traceback.format_exc()
+                try:
+                    COMPARE.mkdir(exist_ok=True)
+                    (COMPARE / "ema_error.log").write_text(tb, encoding="utf-8")
+                except Exception:
+                    pass
+                log.append("ERROR (also saved to compare/ema_error.log):\n" + tb)
+                yield show()
         ema_btn.click(make_ema_only, inputs=proj_dd,
                       outputs=[result_panel, result_path])
         ema_cmp_btn.click(lambda proj: start_test(proj, phase3_only=True),
@@ -776,6 +1095,7 @@ with gr.Blocks(title="Anima Trainflow Compare", fill_width=True) as ui:
                           outputs=[proj_check, proj_dd])
         refresh_btn2.click(refresh_projects, inputs=[proj_check, proj_dd],
                            outputs=[proj_check, proj_dd])
+        reset_btn.click(reset_project, inputs=proj_dd, outputs=outputs)
 
 if __name__ == "__main__":
     # Remote access (e.g. phone via Tailscale) is opt-in only, shared
