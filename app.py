@@ -46,6 +46,60 @@ HEAD = """<style>
 }
 </style>"""
 
+# JPEG XL dataset support is opt-in: sd-scripts enables .jxl only when
+# pillow-jxl-plugin is installed (GPL-3.0; not bundled, install it
+# yourself). Importing it here only registers the Pillow codec.
+try:
+    import pillow_jxl  # noqa: F401
+    _JXL_AVAILABLE = True
+except Exception:
+    _JXL_AVAILABLE = False
+
+IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.jxl'}
+
+def output_image_format():
+    """Format for training-side generated images (Smart Crop output).
+    ANIMA_TRAIN_IMAGE_FORMAT=png|webp|jxl, default png (legacy).
+    webp/jxl are written lossless. Display-side images (Compare
+    candidates, previews) use ANIMA_DISPLAY_IMAGE_FORMAT instead,
+    png|webp only, since browsers cannot show JPEG XL."""
+    fmt = (os.environ.get("ANIMA_TRAIN_IMAGE_FORMAT")
+           or os.environ.get("ANIMA_OUTPUT_IMAGE_FORMAT", "png")).strip().lower()
+    return fmt if fmt in ("png", "webp", "jxl") else "png"
+
+def display_image_format():
+    """Format for display-side generated images (previews, EMA test
+    image). ANIMA_DISPLAY_IMAGE_FORMAT=png|webp, default png."""
+    fmt = os.environ.get("ANIMA_DISPLAY_IMAGE_FORMAT", "png").strip().lower()
+    return fmt if fmt in ("png", "webp") else "png"
+
+def read_image_bgr(path):
+    """cv2.imread with a Pillow fallback (JPEG XL has no cv2 codec)."""
+    img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if img is not None:
+        return img
+    with Image.open(path) as pil:
+        rgb = np.asarray(pil.convert("RGB"))
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+def write_image_bgr(path, img_bgr, fmt):
+    if fmt == "webp":
+        # OpenCV: quality 101 = lossless WebP.
+        ok = cv2.imwrite(str(path), img_bgr, [cv2.IMWRITE_WEBP_QUALITY, 101])
+        if not ok:
+            raise IOError(f"failed to write {path}")
+    elif fmt == "jxl":
+        if not _JXL_AVAILABLE:
+            raise IOError("JPEG XL output needs pillow-jxl-plugin "
+                          "(pip install pillow-jxl-plugin)")
+        rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+        Image.fromarray(rgb).save(str(path), lossless=True)
+    else:
+        ok = cv2.imwrite(str(path), img_bgr, [cv2.IMWRITE_PNG_COMPRESSION, 4])
+        if not ok:
+            raise IOError(f"failed to write {path}")
+
+
 CSS = """
 /* Batch queue accent: teal, distinct from the indigo default theme */
 button.batch-primary {
@@ -440,7 +494,7 @@ def analyze_dataset_resolution(dataset_path: str) -> Tuple[int, int]:
     path = Path(dataset_path)
     if not path.exists(): return 512, 768
 
-    valid_exts = {'.png', '.jpg', '.jpeg', '.webp'}
+    valid_exts = IMAGE_EXTS
     image_files = [f for f in path.glob('*') if f.is_file() and f.suffix.lower() in valid_exts]
     if not image_files: return 512, 768
 
@@ -552,7 +606,7 @@ def create_dataset_toml(project_name, dataset_path, trigger_word, base_res, max_
         prefix = None
 
     path = Path(dataset_path)
-    valid_exts = {'.png', '.jpg', '.jpeg', '.webp', '.bmp'}
+    valid_exts = IMAGE_EXTS
     images = sorted(f for f in path.glob('*') if f.is_file() and f.suffix.lower() in valid_exts)
 
     groups = {}
@@ -840,7 +894,15 @@ def run_smart_crop_ui(dataset_dir: str, side_min: float, side_max: float, curren
 
     backup_dir = path / "original_images"
     backup_dir.mkdir(parents=True, exist_ok=True)
-    valid_exts = {'.png', '.jpg', '.jpeg', '.webp', '.bmp'}
+    valid_exts = IMAGE_EXTS
+    out_fmt = output_image_format()
+    if out_fmt == "jxl" and not _JXL_AVAILABLE:
+        log_lines.append("❌ Error: ANIMA_TRAIN_IMAGE_FORMAT=jxl needs "
+                         "pillow-jxl-plugin (pip install pillow-jxl-plugin)")
+        yield "\n".join(log_lines)
+        return
+    log_lines.append(f"🖼️ Output format: {out_fmt} "
+                     "(ANIMA_TRAIN_IMAGE_FORMAT, lossless)")
 
     available_buckets = smart_cropper.get_valid_buckets(int(side_min), int(side_max))
     log_lines.append(f"📋 Buckets configured: {len(available_buckets)}")
@@ -850,7 +912,7 @@ def run_smart_crop_ui(dataset_dir: str, side_min: float, side_max: float, curren
     for f in path.glob('*'):
         if f.is_file() and f.suffix.lower() in valid_exts and f.parent != backup_dir:
             try:
-                if f.suffix.lower() == '.png':
+                if f.suffix.lower() == f'.{out_fmt}':
                     with Image.open(f) as img:
                         if img.size in available_buckets:
                             continue
@@ -868,7 +930,7 @@ def run_smart_crop_ui(dataset_dir: str, side_min: float, side_max: float, curren
             with Image.open(orig) as img:
                 w, h = img.size
             (tw, th), reason = smart_cropper.get_best_bucket(w, h, available_buckets)
-            out_p = path / f"{orig.stem}.png"
+            out_p = path / f"{orig.stem}.{out_fmt}"
             
             if out_p.exists():
                 with Image.open(out_p) as check:
@@ -898,10 +960,10 @@ def run_smart_crop_ui(dataset_dir: str, side_min: float, side_max: float, curren
             in_p, out_p, tw, th = task_data
             nonlocal processed
             try:
-                img = cv2.imread(str(in_p))
+                img = read_image_bgr(in_p)
                 if img is not None:
                     res = smart_cropper.process_image(img, tw, th)
-                    cv2.imwrite(str(out_p), res, [cv2.IMWRITE_PNG_COMPRESSION, 4])
+                    write_image_bgr(out_p, res, out_fmt)
                 
                 with lock:
                     processed += 1
@@ -1032,7 +1094,7 @@ def run_auto_tagging(dataset_dir, gen_thresh, char_thresh, overwrite, current_lo
         yield "\n".join(log_lines)
         return
 
-    valid_exts = {'.png', '.jpg', '.jpeg', '.webp'}
+    valid_exts = IMAGE_EXTS
     all_files = [f for f in Path(dataset_dir).glob('*') if f.is_file() and f.suffix.lower() in valid_exts]
     
     image_files = []
@@ -1406,7 +1468,7 @@ def auto_steps_value(dataset_path, train_purpose, batch_size, grad_acc):
     """Auto steps from dataset image count; None if not computable."""
     if not dataset_path or not os.path.exists(dataset_path):
         return None
-    exts = {'.png', '.jpg', '.jpeg', '.webp', '.bmp'}
+    exts = IMAGE_EXTS
     files = [f for f in Path(dataset_path).glob('*')
              if f.is_file() and f.suffix.lower() in exts]
     if not files:
@@ -1484,7 +1546,7 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
     if not dataset_path or not os.path.exists(dataset_path): 
         dataset_errors.append(f"❌ Dataset path not found: {dataset_path}")
     else:
-        valid_exts = {'.png', '.jpg', '.jpeg', '.webp', '.bmp'}
+        valid_exts = IMAGE_EXTS
         dataset_path_obj = Path(dataset_path)
         image_files = [f for f in dataset_path_obj.glob('*') if f.is_file() and f.suffix.lower() in valid_exts]
         
@@ -1709,9 +1771,16 @@ def run_ema_test_generation(ema_path, project_name, trigger_word, pos, neg, w, h
     if not new_images:
         return "⚠️ EMA test generation finished but no image was found."
     newest = max(new_images, key=lambda f: f.stat().st_mtime)
-    target = sample_dir / f"{ema_path.stem}_seed{int(seed)}.png"
+    # EMA test image lands in the preview gallery: display-side format.
+    disp_fmt = display_image_format()
+    target = sample_dir / f"{ema_path.stem}_seed{int(seed)}.{disp_fmt}"
     try:
-        newest.replace(target)
+        if disp_fmt == "webp":
+            with Image.open(newest) as img:
+                img.save(str(target), lossless=True)
+            newest.unlink()
+        else:
+            newest.replace(target)
     except Exception:
         target = newest
     return f"🖼️ EMA test image generated -> sample/{target.name}"
