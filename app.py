@@ -731,9 +731,23 @@ def create_training_toml(project_name, config_save_dir, actual_output_dir, rank,
 def get_latest_images(sample_dir):
     if not sample_dir.exists(): return []
     images = glob.glob(str(sample_dir / "*.png")) + glob.glob(str(sample_dir / "*.jpg")) + glob.glob(str(sample_dir / "*.webp"))
-    images.sort(key=os.path.getmtime, reverse=True)
-    
-    return [(img, Path(img).name) for img in images[:MAX_GALLERY_IMAGES]]
+    # Skip files still being written or converted (sample PNG -> WebP):
+    # handing Gradio a locked/vanishing file raises PermissionError in
+    # its cache hashing. Only return files untouched for a few seconds
+    # that can actually be opened.
+    now = time.time()
+    stable = []
+    for img in images:
+        try:
+            if now - os.path.getmtime(img) < 3:
+                continue
+            with open(img, "rb") as f:
+                f.read(1)
+        except OSError:
+            continue
+        stable.append(img)
+    stable.sort(key=os.path.getmtime, reverse=True)
+    return [(img, Path(img).name) for img in stable[:MAX_GALLERY_IMAGES]]
 
 
 # ==========================================
