@@ -1,0 +1,188 @@
+diff --git a/training/sd-scripts/train_network.py b/training/sd-scripts/train_network.py
+--- a/training/sd-scripts/train_network.py
++++ b/training/sd-scripts/train_network.py
+@@ -70,6 +70,64 @@
+         self.is_sdxl = False
+         self.run_controller = run_control.RunController(None)  # disabled until train() creates the real one
+ 
++    # TrainFlow overlay patch: LoRA norm logging for networks without
++    # weight_norms()/grad_norms() (e.g. Anima's LoRANetwork in sd-scripts
++    # v0.13.1, which only has apply_max_norm_regularization()).
++    def _overlay_lora_modules(self, network):
++        cached = getattr(self, "_overlay_lora_modules_cache", None)
++        if cached is not None and cached[0] == id(network):
++            return cached[1]
++        modules = [
++            m
++            for m in network.modules()
++            if hasattr(m, "lora_down") and hasattr(m, "lora_up") and hasattr(m.lora_down, "weight") and hasattr(m.lora_up, "weight")
++        ]
++        self._overlay_lora_modules_cache = (id(network), modules)
++        return modules
++
++    def _overlay_weight_norms(self, network):
++        """(max, mean) Frobenius norm of scale * (lora_up @ lora_down) per key.
++
++        Uses ||A B||_F^2 = sum((A^T A) * (B B^T)) so the full up/down
++        product matrix is never materialized.
++        """
++        try:
++            with torch.no_grad():
++                norms = []
++                for m in self._overlay_lora_modules(network):
++                    up = m.lora_up.weight.detach().float()
++                    down = m.lora_down.weight.detach().float()
++                    up2 = up.reshape(up.shape[0], -1)
++                    down2 = down.reshape(down.shape[0], -1)
++                    if up2.shape[1] != down2.shape[0]:
++                        continue
++                    scale = float(getattr(m, "scale", 1.0))
++                    norm_sq = (scale**2) * ((up2.t() @ up2) * (down2 @ down2.t())).sum()
++                    norms.append(norm_sq.clamp(min=0).sqrt())
++                if not norms:
++                    return None, None
++                stacked = torch.stack(norms)
++                max_norm, mean_norm = torch.stack([stacked.max(), stacked.mean()]).tolist()
++                return max_norm, mean_norm
++        except Exception:
++            return None, None
++
++    def _overlay_grad_norm(self, network):
++        """Mean per-tensor Frobenius norm of LoRA gradients (call before zero_grad)."""
++        try:
++            with torch.no_grad():
++                grad_norms = [
++                    p.grad.detach().float().norm()
++                    for m in self._overlay_lora_modules(network)
++                    for p in (m.lora_down.weight, m.lora_up.weight)
++                    if p.grad is not None
++                ]
++                if not grad_norms:
++                    return None
++                return torch.stack(grad_norms).mean().item()
++        except Exception:
++            return None
++
+     # TODO 他のスクリプトと共通化する
+     def generate_step_logs(
+         self,
+@@ -1869,6 +1927,16 @@
+ 
+                     if accelerator.sync_gradients:
+                         self.all_reduce_network(accelerator, network)  # sync DDP grad manually
++
++                        # TrainFlow overlay patch: capture grad norm before
++                        # clipping and before zero_grad() below wipes it.
++                        # Every 10 steps is enough for calibration and keeps
++                        # overhead negligible.
++                        if global_step % 10 == 0:
++                            grad_norm_value = self._overlay_grad_norm(accelerator.unwrap_model(network))
++                            if grad_norm_value is not None:
++                                self._overlay_mean_grad_norm = grad_norm_value
++
+                         if args.max_grad_norm != 0.0:
+                             params_to_clip = accelerator.unwrap_model(network).get_trainable_params()
+                             accelerator.clip_grad_norm_(params_to_clip, args.max_grad_norm)
+@@ -1878,6 +1946,13 @@
+                         if hasattr(network, "update_norms"):
+                             network.update_norms()
+ 
++                    # TrainFlow overlay patch: capture grad norm before zeroing
++                    try:
++                        import torch as _torch
++                        _gn = [_p.grad.detach().float().norm() for _p in accelerator.unwrap_model(network).parameters() if _p.requires_grad and _p.grad is not None]
++                        _tf_grad_norm = _torch.stack(_gn).mean().item() if _gn else None
++                    except Exception:
++                        _tf_grad_norm = None
+                     optimizer.step()
+                     lr_scheduler.step()
+                     optimizer.zero_grad(set_to_none=True)
+@@ -1901,8 +1976,18 @@
+                         keys_scaled = None
+                         max_mean_logs = {}
+                     else:
+-                        keys_scaled, mean_norm, maximum_norm = None, None, None
+-                        mean_grad_norm = None
++                        # TrainFlow overlay patch: Anima's LoRANetwork has no
++                        # weight_norms(), so compute norms directly (every
++                        # 10 steps, cached in between). combined_norm needs
++                        # the original weights, which Anima modules drop in
++                        # apply_to(), so it stays unlogged.
++                        if global_step % 10 == 0 or not hasattr(self, "_overlay_weight_norms_cache"):
++                            self._overlay_weight_norms_cache = self._overlay_weight_norms(
++                                accelerator.unwrap_model(network)
++                            )
++                        maximum_norm, mean_norm = self._overlay_weight_norms_cache
++                        keys_scaled = None
++                        mean_grad_norm = getattr(self, "_overlay_mean_grad_norm", None)
+                         mean_combined_norm = None
+                         max_mean_logs = {}
+ 
+@@ -1952,7 +2037,66 @@
+                 current_loss = loss.detach().item()
+                 loss_recorder.add(epoch=epoch, step=step, loss=current_loss)
+                 avr_loss: float = loss_recorder.moving_average
+-                logs = {"avr_loss": avr_loss}  # , "lr": lr_scheduler.get_last_lr()[0]}
++                logs = {"avr_loss": avr_loss}
++                # TrainFlow overlay patch: show Prodigy/DAdapt effective LR (d)
++                try:
++                    _pg = optimizer.param_groups[0]
++                    if "d" in _pg:
++                        logs["d"] = float(_pg["d"])
++                    logs["lr"] = float(_pg.get("lr", 0.0))
++                except Exception:
++                    pass
++                # TrainFlow overlay patch: log LoRA weight/grad norms
++                # Anima LoRA network may not provide weight_norms(); compute
++                # per-parameter norms directly as a fallback.
++                if maximum_norm is None:
++                    try:
++                        import torch as _torch
++                        _wn = []
++                        _gn = []
++                        for _param in accelerator.unwrap_model(network).parameters():
++                            if _param.requires_grad:
++                                _wn.append(_param.detach().float().norm())
++                                if _param.grad is not None:
++                                    _gn.append(_param.grad.detach().float().norm())
++                        if _wn:
++                            _wn_t = _torch.stack(_wn)
++                            maximum_norm = _wn_t.max().item()
++                            mean_norm = _wn_t.mean().item()
++                            mean_combined_norm = _wn_t.norm().item()
++                        if _gn:
++                            mean_grad_norm = _torch.stack(_gn).mean().item()
++                        if mean_grad_norm is None:
++                            mean_grad_norm = globals().get('_tf_grad_norm') if False else None
++                    except Exception:
++                        pass
++                try:
++                    if maximum_norm is not None:
++                        logs["max_norm"] = round(float(maximum_norm), 4)
++                    if mean_norm is not None:
++                        logs["mean_norm"] = round(float(mean_norm), 4)
++                    _gn_val = mean_grad_norm if mean_grad_norm is not None else locals().get("_tf_grad_norm")
++                    if _gn_val is not None:
++                        logs["grad_norm"] = round(float(_gn_val), 6)
++                    if mean_combined_norm is not None:
++                        logs["combined_norm"] = round(float(mean_combined_norm), 4)
++                    if keys_scaled is not None:
++                        logs["keys_scaled"] = int(keys_scaled)
++                    logs["loss"] = round(float(current_loss), 4)
++                    try:
++                        _repeats = max(1, getattr(train_dataset_group.datasets[0], "num_repeats", 1)) if train_dataset_group.datasets else 1
++                        _unique = max(1.0, train_dataset_group.num_train_images / _repeats)
++                        logs["epoch"] = round(global_step * total_batch_size / _unique, 2)
++                    except Exception:
++                        logs["epoch"] = int(epoch) + 1
++                    try:
++                        import torch as _torch
++                        if _torch.cuda.is_available():
++                            logs["vram_gb"] = round(_torch.cuda.memory_reserved() / 1e9, 2)
++                    except Exception:
++                        pass
++                except Exception:
++                    pass
+                 progress_bar.set_postfix(**{**max_mean_logs, **logs})
+ 
+                 step_logs = None

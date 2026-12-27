@@ -1,0 +1,160 @@
+diff --git a/training/sd-scripts/library/dataset.py b/training/sd-scripts/library/dataset.py
+index 8451115..f3039d5 100644
+--- a/training/sd-scripts/library/dataset.py
++++ b/training/sd-scripts/library/dataset.py
+@@ -884,6 +884,129 @@ class BaseDataset(torch.utils.data.Dataset):
+             ]
+         )
+ 
++    # --- Hybrid disk/RAM cache (local patch) ---
++    # The disk cache is created and validated exactly as upstream does
++    # (cache_latents_to_disk / cache_text_encoder_outputs_to_disk stay on,
++    # and the cache files are kept). After that, every cache file is loaded
++    # into RAM once, so __getitem__ takes the existing in-memory path
++    # (info.latents / info.text_encoder_outputs) instead of re-opening and
++    # unpacking the .npz files at every training step. The first run still
++    # creates the cache; later runs only load it. Set ANIMA_CACHE_HYBRID=0
++    # in the environment to restore the upstream per-step disk reads.
++
++    @staticmethod
++    def _hybrid_cache_enabled() -> bool:
++        return os.environ.get("ANIMA_CACHE_HYBRID", "1") != "0"
++
++    def _preload_latents_to_ram(self, caching_strategy, accelerator: Accelerator):
++        if not self._hybrid_cache_enabled() or not caching_strategy.cache_to_disk:
++            return
++        if accelerator.num_processes > 1:
++            # Each process only caches its own shard; the other shards may
++            # not be written yet, so do not preload in multi-process runs.
++            logger.info("hybrid cache: skipped for latents (multi-process training)")
++            return
++        targets = [
++            info
++            for info in self.image_data.values()
++            if info.latents is None and info.latents_npz is not None
++        ]
++        total = len(targets)
++        if total == 0:
++            return
++        # Progress is reported via the logger (not tqdm) at roughly 10%
++        # intervals: tqdm's carriage-return updates do not survive the
++        # stdout pipe of launcher UIs such as TrainFlow, which made this
++        # phase look frozen.
++        logger.info(f"hybrid cache: preloading latents for {total} images into RAM...")
++        progress_step = max(1, total // 10)
++        loaded = 0
++        total_bytes = 0
++        for i, info in enumerate(targets, start=1):
++            if i % progress_step == 0 and i < total:
++                logger.info(
++                    f"hybrid cache: preloading latents {i}/{total} ({i * 100 // total}%)"
++                )
++            try:
++                latents, original_size, crop_ltrb, flipped_latents, alpha_mask = (
++                    caching_strategy.load_latents_from_disk(info.latents_npz, info.bucket_reso)
++                )
++            except Exception as e:
++                # Keep the disk path for this image instead of failing the run.
++                logger.warning(f"hybrid cache: failed to preload latents {info.latents_npz}: {e}")
++                continue
++            info.latents = torch.FloatTensor(latents)
++            info.latents_original_size = original_size
++            info.latents_crop_ltrb = crop_ltrb
++            if flipped_latents is not None:
++                info.latents_flipped = torch.FloatTensor(flipped_latents)
++            if alpha_mask is not None:
++                info.alpha_mask = torch.FloatTensor(alpha_mask)
++            loaded += 1
++            total_bytes += info.latents.numel() * info.latents.element_size()
++            if info.latents_flipped is not None:
++                total_bytes += info.latents_flipped.numel() * info.latents_flipped.element_size()
++            if info.alpha_mask is not None:
++                total_bytes += info.alpha_mask.numel() * info.alpha_mask.element_size()
++        if loaded > 0:
++            logger.info(
++                f"hybrid cache: preloaded latents for {loaded} images into RAM "
++                f"(~{total_bytes / 1024 / 1024:.0f} MB); disk cache files are kept"
++            )
++
++    def _preload_text_encoder_outputs_to_ram(self, caching_strategy, accelerator: Accelerator):
++        if not self._hybrid_cache_enabled() or not caching_strategy.cache_to_disk:
++            return
++        if accelerator.num_processes > 1:
++            logger.info("hybrid cache: skipped for text encoder outputs (multi-process training)")
++            return
++        if caching_strategy.supports_multiple_caption_candidates:
++            # The in-memory form is a per-candidate list there; only the
++            # single-candidate form (e.g. Anima) is preloaded by this patch.
++            logger.info("hybrid cache: skipped for text encoder outputs (multiple caption candidates)")
++            return
++        targets = [
++            info
++            for info in self.image_data.values()
++            if info.text_encoder_outputs is None and info.text_encoder_outputs_npz is not None
++        ]
++        total = len(targets)
++        if total == 0:
++            return
++        logger.info(
++            f"hybrid cache: preloading text encoder outputs for {total} images into RAM..."
++        )
++        progress_step = max(1, total // 10)
++        loaded = 0
++        total_bytes = 0
++        for i, info in enumerate(targets, start=1):
++            if i % progress_step == 0 and i < total:
++                logger.info(
++                    f"hybrid cache: preloading text encoder outputs {i}/{total} "
++                    f"({i * 100 // total}%)"
++                )
++            try:
++                outputs = caching_strategy.load_outputs_npz(info.text_encoder_outputs_npz)
++            except Exception as e:
++                logger.warning(
++                    f"hybrid cache: failed to preload text encoder outputs {info.text_encoder_outputs_npz}: {e}"
++                )
++                continue
++            # Same form as the in-memory cache (see cache_batch_outputs):
++            # a tuple/list of numpy arrays plus the caption dropout rate.
++            info.text_encoder_outputs = outputs
++            loaded += 1
++            for arr in outputs:
++                nbytes = getattr(arr, "nbytes", None)
++                if nbytes is None and hasattr(arr, "numel"):
++                    nbytes = arr.numel() * arr.element_size()
++                total_bytes += nbytes or 0
++        if loaded > 0:
++            logger.info(
++                f"hybrid cache: preloaded text encoder outputs for {loaded} images into RAM "
++                f"(~{total_bytes / 1024 / 1024:.0f} MB); disk cache files are kept"
++            )
++
+     def new_cache_latents(self, model: Any, accelerator: Accelerator):
+         r"""
+         a brand new method to cache latents. This method caches latents with caching strategy.
+@@ -991,6 +1114,8 @@ class BaseDataset(torch.utils.data.Dataset):
+         finally:
+             executor.shutdown()
+ 
++        self._preload_latents_to_ram(caching_strategy, accelerator)
++
+     def new_cache_text_encoder_outputs(self, models: List[Any], accelerator: Accelerator):
+         r"""
+         a brand new method to cache text encoder outputs. This method caches text encoder outputs with caching strategy.
+@@ -1056,6 +1181,7 @@ class BaseDataset(torch.utils.data.Dataset):
+ 
+         if len(batches) == 0:
+             logger.info("no Text Encoder outputs to cache")
++            self._preload_text_encoder_outputs_to_ram(caching_strategy, accelerator)
+             return
+ 
+         # iterate batches
+@@ -1070,6 +1196,8 @@ class BaseDataset(torch.utils.data.Dataset):
+                 captions = [captions[0] for captions in captions_list]
+                 caching_strategy.cache_batch_outputs(tokenize_strategy, models, text_encoding_strategy, infos, captions)
+ 
++        self._preload_text_encoder_outputs_to_ram(caching_strategy, accelerator)
++
+     def get_image_size(self, image_path):
+         if image_path.endswith(".jxl") or image_path.endswith(".JXL"):
+             return get_jxl_size(image_path)
