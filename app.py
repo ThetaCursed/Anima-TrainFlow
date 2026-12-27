@@ -1600,6 +1600,15 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
     env["KMP_WARNINGS"] = "0"
     env["CUDA_VISIBLE_DEVICES"] = "0"
     env["ACCELERATE_USE_CPU"] = "False"
+    if torch_compile:
+        # Keep compile caches inside this TrainFlow folder instead of the
+        # per-user temp/home defaults: the cache is only useful to this
+        # install, and temp cleanup would otherwise force recompilation.
+        compile_cache = ROOT / "compile_cache"
+        (compile_cache / "inductor").mkdir(parents=True, exist_ok=True)
+        (compile_cache / "triton").mkdir(parents=True, exist_ok=True)
+        env["TORCHINDUCTOR_CACHE_DIR"] = str(compile_cache / "inductor")
+        env["TRITON_CACHE_DIR"] = str(compile_cache / "triton")
 
     session = TrainingSession(sample_dir)
     TRAIN_SESSION = session
