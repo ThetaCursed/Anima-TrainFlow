@@ -1,7 +1,15 @@
 """Anima TrainFlow Compare - separate app, does not modify TrainFlow."""
-import csv, html, itertools, json, os, random, re, shutil, subprocess, sys, threading, traceback, uuid
+import csv, html, itertools, json, os, queue, random, re, shutil, subprocess, sys, threading, traceback, uuid, warnings
 from datetime import datetime
 from pathlib import Path
+# Gradio/Starlette version skew floods the console with this warning on
+# every queue join; a flooded/blocked console can stall generation.
+warnings.filterwarnings("ignore", message=".*HTTP_422_UNPROCESSABLE_ENTITY.*")
+try:
+    from starlette.exceptions import StarletteDeprecationWarning
+    warnings.filterwarnings("ignore", category=StarletteDeprecationWarning)
+except Exception:
+    pass
 import gradio as gr
 
 ROOT = Path(__file__).resolve().parent          # place in TrainFlow root
@@ -19,6 +27,34 @@ PROGRESS_FILE = COMPARE / "generation_progress.txt"
 # an older candidate definition (d_plateau, norm25/50/75, ema_s020, ...)
 # must never enter judging, or pairs mix two different definitions.
 CANDIDATE_LABELS = tuple(f"norm{p}" for p in range(30, 100, 5)) + ("final", "top4ema")
+
+# Compare images are display-side (shown in the browser for judging),
+# so the format is png|webp only -- browsers cannot show JPEG XL.
+# ANIMA_DISPLAY_IMAGE_FORMAT=webp saves lossless WebP; default png.
+# Existing images in either format are detected and skipped.
+DISPLAY_EXTS = (".png", ".webp")
+def display_image_format():
+    fmt = os.environ.get("ANIMA_DISPLAY_IMAGE_FORMAT", "png").strip().lower()
+    return fmt if fmt in ("png", "webp") else "png"
+
+def _candidate_images(setting_dir):
+    imgs = {}
+    for ext in DISPLAY_EXTS:
+        for p in setting_dir.glob(f"*{ext}"):
+            if p.stem in CANDIDATE_LABELS:
+                imgs.setdefault(p.stem, p)
+    return imgs
+
+def _convert_to_display(src_png, dest):
+    """Inference writes PNG; convert to the display format if needed."""
+    if dest.suffix.lower() == ".png":
+        Path(src_png).replace(dest)
+    else:
+        from PIL import Image
+        with Image.open(src_png) as img:
+            img.save(str(dest), lossless=True)
+        Path(src_png).unlink()
+
 COARSE_LABELS = ("norm40", "norm55", "norm70", "norm85", "final")
 
 def load_settings():
@@ -27,7 +63,8 @@ def load_settings():
 
 def projects():
     if not OUTPUT.exists(): return []
-    return sorted(p.name for p in OUTPUT.iterdir() if p.is_dir())
+    return sorted(p.name for p in OUTPUT.iterdir()
+                  if p.is_dir() and not p.name.startswith("."))
 
 def project_choices():
     """(label, value) pairs; projects without checkpoints are marked."""
@@ -43,7 +80,8 @@ def blind_choices():
     if not COMPARE.exists(): return []
     out = []
     for p in sorted(COMPARE.iterdir()):
-        if p.is_dir() and any(p.glob("*/*.png")):
+        if (p.is_dir() and not p.name.startswith(".")
+                and any(p.glob(f"*/*{ext}") for ext in DISPLAY_EXTS)):
             out.append(p.name)
     return out
 
@@ -147,7 +185,8 @@ def _generate(selected):
             f"  WARNING: {len(cands)} candidates (expected 15; merged duplicates or unreadable train.log)"
         yield f"{proj}: candidates = {desc}{warn}"
         obsolete = sorted({p.name for d in (COMPARE / proj).glob("*")
-                           if d.is_dir() for p in d.glob("*.png")
+                           if d.is_dir() for ext in DISPLAY_EXTS
+                           for p in d.glob(f"*{ext}")
                            if p.stem not in CANDIDATE_LABELS})
         if obsolete:
             yield (f"{proj}: ignoring {len(obsolete)} image(s) from an older "
@@ -177,8 +216,9 @@ def _generate(selected):
             todo = []
             for proj_, i, cfg, label_, lora_, step in items:
                 out_dir = COMPARE / proj / f"{i:03d}"
-                dest = out_dir / f"{label}.png"
-                if dest.exists():
+                dest = out_dir / f"{label}.{display_image_format()}"
+                if any((out_dir / f"{label}{ext}").exists()
+                       for ext in DISPLAY_EXTS):
                     done += 1; yield f"{done}/{total} skip {proj} {i:03d} {label}"
                 else:
                     out_dir.mkdir(parents=True, exist_ok=True)
@@ -212,7 +252,7 @@ def _generate(selected):
             r = subprocess.run(cmd, capture_output=True, text=True, env=env)
             new = sorted(tmp_dir.glob("*.png"), key=lambda p: p.stat().st_mtime)
             for (i, cfg, dest), src in zip(todo, new):
-                src.rename(dest)
+                _convert_to_display(src, dest)
             for i, cfg, dest in todo:
                 done += 1
                 yield f"{done}/{total} {proj} {i:03d} {label} {'OK' if dest.exists() else 'FAIL: ' + r.stderr[-300:]}"
@@ -228,6 +268,15 @@ def _generate(selected):
 # the Gradio process itself never holds the model.
 
 def _resident_worker(job_path):
+    # Diagnostic log written by the worker itself, independent of the
+    # GUI/pipe, so a stall or silent exit leaves its last stage behind.
+    import faulthandler
+    _wlog_f = open(COMPARE / "worker_log.txt", "a", encoding="utf-8")
+    faulthandler.enable(file=_wlog_f)
+    def wlog(msg):
+        _wlog_f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}\n")
+        _wlog_f.flush()
+    wlog("worker start")
     job = json.loads(Path(job_path).read_text(encoding="utf-8"))
     s, groups = job["settings"], job["groups"]
     sys.path.insert(0, str(ROOT / "training" / "sd-scripts"))
@@ -255,7 +304,9 @@ def _resident_worker(job_path):
         mi.strategy_anima.AnimaTextEncodingStrategy())
 
     print("Loading base model (resident)...", flush=True)
+    wlog("loading base model")
     anima = mi.load_dit_model(args, device, gen_settings.dit_weight_dtype)
+    wlog("base model loaded")
     params = dict(anima.named_parameters())
 
     # Union of LoRA-targeted params across all groups; snapshot base values.
@@ -309,13 +360,17 @@ def _resident_worker(job_path):
                     p.data = p.data + 1.0 * conved * scale
         torch.cuda.synchronize()
 
+    wlog("vae/text encoder loaded; entering generation loop")
     for g in groups:
+        wlog(f"apply_lora start {g.get('label', '?')}")
         sd = {k: v for k, v in load_file(g["lora"]).items()
               if k.startswith("lora_unet_")}
         apply_lora(sd)
         del sd
+        wlog(f"apply_lora done {g.get('label', '?')}")
         for item in g["items"]:
             cfg, dest = item["cfg"], Path(item["dest"])
+            wlog(f"item start {dest}")
             args.prompt = cfg["prompt"]
             args.negative_prompt = cfg["negative"]
             args.image_size = [cfg["height"], cfg["width"]]
@@ -333,14 +388,18 @@ def _resident_worker(job_path):
                 text_data = {"context": context, "context_null": context_null}
                 if cache_text:
                     text_cache[key] = text_data
+            wlog(f"text prepared {dest.name}")
             with torch.no_grad():
                 latent = mi.generate(args, gen_settings, {"model": anima}, text_data)
+            wlog(f"generated {dest.name}")
             before = set(dest.parent.glob("*.png"))
             mi.save_output(args, vae, latent, device)
+            wlog(f"saved {dest.name}")
             vae.to("cpu")
             new = [p for p in dest.parent.glob("*.png") if p not in before]
             if new:
-                max(new, key=lambda p: p.stat().st_mtime).replace(dest)
+                _convert_to_display(
+                    max(new, key=lambda p: p.stat().st_mtime), dest)
             print(f"RESULT {dest} {'OK' if dest.exists() else 'FAIL'}", flush=True)
 
 def _generate_resident_project(s, groups, total, done):
@@ -355,15 +414,31 @@ def _generate_resident_project(s, groups, total, done):
     cmd = [sys.executable, str(Path(__file__).resolve()),
            "--resident-worker", str(job_path)]
     env = dict(os.environ); env.pop("PYTHONSAFEPATH", None)
+    env["TQDM_DISABLE"] = "1"  # progress bars only fill the pipe
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, env=env)
     meta = {}
     for proj, label, lora, todo in groups:
         for i, cfg, dest in todo:
             meta[str(dest)] = (proj, i, label)
+    # Drain the worker pipe on its own thread: if the GUI event loop
+    # stalls (e.g. console selection mode blocking a warning write),
+    # the pipe must not fill up and block the worker mid-generation.
+    lines_q = queue.Queue()
+    def _drain():
+        try:
+            for raw in proc.stdout:
+                lines_q.put(raw)
+        except Exception:
+            pass
+        lines_q.put(None)
+    threading.Thread(target=_drain, daemon=True).start()
     tail = []
-    for line in proc.stdout:
-        line = line.rstrip()
+    while True:
+        raw = lines_q.get()
+        if raw is None:
+            break
+        line = raw.rstrip()
         if line.startswith("RESULT "):
             dest = line[len("RESULT "):].rsplit(" ", 1)[0]
             proj, i, label = meta.get(dest, ("?", 0, "?"))
@@ -455,7 +530,7 @@ def build_pairs(proj, phase3_only=False):
     if not base.exists(): return 0, []
     settings = []
     for setting_dir in sorted(p for p in base.iterdir() if p.is_dir()):
-        imgs = {p.stem: p for p in setting_dir.glob("*.png") if p.stem in CANDIDATE_LABELS}
+        imgs = _candidate_images(setting_dir)
         if imgs: settings.append((setting_dir.name, imgs))
     def unjudged(setting, a, b):
         return (proj, setting, a, b) not in done and (proj, setting, b, a) not in done
@@ -531,6 +606,39 @@ def tally(proj, exclude_top4ema=False):
                 wins[r["b"]] = wins.get(r["b"], 0) + 0.5
     return wins, matches
 
+def judging_complete(proj):
+    """Phase 1+2 fully judged for this project (phase 3 may remain)."""
+    if not proj:
+        return False
+    _wins, matches = tally(proj, exclude_top4ema=True)
+    if not matches:
+        return False
+    phase, pairs = build_pairs(proj)
+    return phase == 3 or not pairs
+
+def top4ema_ready(proj):
+    """top4ema checkpoint and at least one generated image exist, so
+    phase-3 judging can actually start."""
+    if not proj:
+        return False
+    if not (OUTPUT / proj / f"{proj}_top4ema.safetensors").exists():
+        return False
+    base = COMPARE / proj
+    return base.exists() and any(
+        "top4ema" in _candidate_images(d)
+        for d in base.iterdir() if d.is_dir())
+
+def button_states(proj):
+    """(Make Top4 EMA, Top4 EMA Compare) updates: Make unlocks (primary
+    colour) once judging is complete; Compare unlocks once the top4ema
+    checkpoint + images exist. Both stay grey/disabled before that."""
+    make = judging_complete(proj)
+    compare = make and top4ema_ready(proj)
+    return (gr.update(interactive=make,
+                      variant="primary" if make else "secondary"),
+            gr.update(interactive=compare,
+                      variant="primary" if compare else "secondary"))
+
 STATE = {"proj": None, "pairs": [], "idx": 0, "total": 0}
 
 def start_test(proj, phase3_only=False):
@@ -543,7 +651,9 @@ def start_test(proj, phase3_only=False):
             (COMPARE / "ema_error.log").write_text(tb, encoding="utf-8")
         except Exception:
             pass
-        return None, None, "ERROR (also saved to compare/ema_error.log):\n" + tb, "", ""
+        return (None, None,
+                "ERROR (also saved to compare/ema_error.log):\n" + tb,
+                "", "", *button_states(proj))
 
 def _start_test(proj, phase3_only=False):
     phase, pairs = build_pairs(proj, phase3_only=phase3_only)
@@ -554,7 +664,7 @@ def _start_test(proj, phase3_only=False):
     return show_pair()
 
 def _blind_copy(src, tmp):
-    dest = tmp / f"{uuid.uuid4().hex}.png"
+    dest = tmp / f"{uuid.uuid4().hex}{Path(src).suffix.lower()}"
     shutil.copyfile(src, dest)
     return str(dest)
 
@@ -860,31 +970,33 @@ def show_pair():
                 return (None, None,
                         f"{STATE['proj']}: No comparison images yet — "
                         "generate them on the Generate tab first "
-                        "(checkpoints must exist).", "", "")
+                        "(checkpoints must exist).", "", "",
+                        *button_states(STATE["proj"]))
             if STATE.get("proj") and not STATE.get("summary_done"):
                 STATE["summary_done"] = True
                 try: write_summary(STATE["proj"])
                 except Exception: pass
             panel, path = result_html(STATE["proj"])
-            return None, None, f"{STATE['proj']}: Judging complete", panel, path
+            return (None, None, f"{STATE['proj']}: Judging complete",
+                    panel, path, *button_states(STATE["proj"]))
     setting, a, b = STATE["pairs"][STATE["idx"]]
     # Serve opaque-named copies: the original filenames are candidate
     # labels (final.png, norm40.png, ...) and would leak through the
     # image URL, breaking the blind.
     tmp = COMPARE / ".blind_tmp"; tmp.mkdir(parents=True, exist_ok=True)
-    for old in tmp.glob("*.png"):
+    for old in [q for ext in DISPLAY_EXTS for q in tmp.glob(f"*{ext}")]:
         try: old.unlink()
         except OSError: pass
     return (_blind_copy(a, tmp), _blind_copy(b, tmp),
             f"{STATE['proj']}  Phase {STATE.get('phase', 1)}  Setting {setting}  {STATE['idx']+1}/{STATE['total']}",
-            "", "")
+            "", "", *button_states(STATE["proj"]))
 
 def reset_project(proj):
     """Delete one project's judgments (results/summary) and its derived
     top4ema checkpoint/images, keeping the generated candidate images.
     A timestamped backup of results.jsonl is kept first."""
     if not proj:
-        return None, None, "No project selected", "", ""
+        return None, None, "No project selected", "", "", *button_states(None)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     removed = 0
     if RESULTS.exists():
@@ -914,15 +1026,16 @@ def reset_project(proj):
     for p in (OUTPUT / proj).glob(f"{proj}_top4ema.safetensors"):
         try: p.unlink()
         except OSError: pass
-    for p in (COMPARE / proj).glob("*/top4ema.png"):
-        try: p.unlink()
-        except OSError: pass
+    for ext in DISPLAY_EXTS:
+        for p in (COMPARE / proj).glob(f"*/top4ema{ext}"):
+            try: p.unlink()
+            except OSError: pass
     STATE.update(proj=None, pairs=[], idx=0, total=0, summary_done=False)
     return (None, None,
             f"{proj}: reset done ({removed} judgments deleted; "
             f"backup results-backup-{stamp}.jsonl). "
             "Candidate images kept — Start / Resume Test to judge again.",
-            "", "")
+            "", "", *button_states(proj))
 
 def judge(result):
     if STATE["idx"] < len(STATE["pairs"]):
@@ -965,6 +1078,11 @@ def save_config(table):
     CONFIG_TXT.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return plan_summary([], config_rows()) + "  (saved)"
 
+def reload_config(selected):
+    """Re-read compare_settings.txt into the table (external edits)."""
+    rows = config_rows()
+    return rows, plan_summary(selected, rows) + "  (reloaded)"
+
 def plan_summary(selected, table):
     rows = table.values.tolist() if hasattr(table, "values") else (table or [])
     n_cfg = sum(1 for r in rows if any(str(v).strip() for v in r if v is not None))
@@ -980,8 +1098,14 @@ if "--resident-worker" in sys.argv:
     _resident_worker(sys.argv[sys.argv.index("--resident-worker") + 1])
     sys.exit(0)
 
-CSS = ".blind-img img { width: 100% !important; height: 78vh !important; object-fit: contain !important; }"
+# All image sizing lives in HEAD, not launch css=: Gradio rewrites css=
+# selectors to higher specificity, which made the 78vh base rule beat the
+# phone rules below (frame stayed tall; a container cap then clipped the
+# image). In one stylesheet, later rules win at equal specificity.
+CSS = ""
 HEAD = """<style>
+.blind-img img { width: 100% !important; height: 78vh !important;
+  object-fit: contain !important; }
 @media (pointer: coarse) and (hover: none), (max-width: 1000px) {
   .gradio-container, .gradio-container .main, .gradio-container .wrap,
   .gradio-container .contain, .gradio-container .tabs, .gradio-container .tabitem,
@@ -992,6 +1116,23 @@ HEAD = """<style>
   .gradio-container .block { padding: 2px !important; }
   .gradio-container .row { gap: 4px !important; }
   .blind-img img { height: 72vh !important; }
+  /* Judge buttons: keep A / same / B on one line (Gradio wraps B below
+     on narrow screens because of the buttons' minimum width). */
+  .judge-row { flex-wrap: nowrap !important; }
+  .judge-row > * { flex: 1 1 0 !important; min-width: 0 !important; }
+  .judge-btn { min-width: 0 !important; width: 100% !important;
+    padding: 10px 2px !important; font-size: 13px !important;
+    line-height: 1.25 !important; white-space: normal !important; }
+}
+/* Portrait phones: the two images sit side by side at ~half the screen
+   width each, so a 72vh frame is mostly empty letterbox. Cap the frame
+   at 76vw (a portrait 832x1216 image in a half-width column needs
+   ~73vw of height, so the image itself does not shrink) and 40vh. */
+@media (pointer: coarse) and (hover: none) and (orientation: portrait),
+       (max-width: 600px) and (orientation: portrait) {
+  .blind-img, .blind-img > div, .blind-img .image-container {
+    min-height: 0 !important; }
+  .blind-img img { height: min(40vh, 76vw) !important; }
 }
 </style>"""
 with gr.Blocks(title="Anima TrainFlow Compare", fill_width=True) as ui:
@@ -1005,12 +1146,15 @@ with gr.Blocks(title="Anima TrainFlow Compare", fill_width=True) as ui:
             wrap=True)
         with gr.Row():
             save_cfg_btn = gr.Button("Save Settings")
+            reload_cfg_btn = gr.Button("Reload Settings")
             plan_text = gr.Markdown(plan_summary([], config_rows()))
         gen_btn = gr.Button("Start Generation", variant="primary")
         gen_log = gr.Textbox(label="Progress", lines=10, value=read_progress())
         progress_timer = gr.Timer(2)
         progress_timer.tick(read_progress, outputs=gen_log)
         save_cfg_btn.click(save_config, inputs=cfg_table, outputs=plan_text)
+        reload_cfg_btn.click(reload_config, inputs=proj_check,
+                             outputs=[cfg_table, plan_text])
         proj_check.change(lambda sel, tbl: plan_summary(sel, tbl), inputs=[proj_check, cfg_table], outputs=plan_text)
         cfg_table.change(lambda sel, tbl: plan_summary(sel, tbl), inputs=[proj_check, cfg_table], outputs=plan_text)
         gen_btn.click(generate_with_progress, inputs=proj_check, outputs=gen_log)
@@ -1024,53 +1168,76 @@ with gr.Blocks(title="Anima TrainFlow Compare", fill_width=True) as ui:
         with gr.Row():
             img_a = gr.Image(label="A", type="filepath", elem_classes=["blind-img"])
             img_b = gr.Image(label="B", type="filepath", elem_classes=["blind-img"])
-        with gr.Row():
-            btn_a = gr.Button("A is more similar")
-            btn_same = gr.Button("About the same")
-            btn_b = gr.Button("B is more similar")
+        with gr.Row(elem_classes=["judge-row"]):
+            btn_a = gr.Button("A is more similar", elem_classes=["judge-btn"])
+            btn_same = gr.Button("About the same", elem_classes=["judge-btn"])
+            btn_b = gr.Button("B is more similar", elem_classes=["judge-btn"])
         result_btn = gr.Button("Show Results")
         with gr.Row():
-            ema_btn = gr.Button("Make Top4 EMA (from results)")
-            ema_cmp_btn = gr.Button("Top4 EMA Compare")
+            # Gated by button_states(): Make unlocks when judging is
+            # complete, Compare when top4ema checkpoint+images exist.
+            ema_btn = gr.Button("Make Top4 EMA (from results)",
+                                variant="secondary", interactive=False)
+            ema_cmp_btn = gr.Button("Top4 EMA Compare",
+                                    variant="secondary", interactive=False)
         result_panel = gr.HTML()
         result_path = gr.Textbox(label="Recommended checkpoint (full path)", interactive=False)
-        outputs = [img_a, img_b, status, result_panel, result_path]
+        outputs = [img_a, img_b, status, result_panel, result_path,
+                   ema_btn, ema_cmp_btn]
+        proj_dd.change(button_states, inputs=proj_dd,
+                       outputs=[ema_btn, ema_cmp_btn])
         start_btn.click(start_test, inputs=proj_dd, outputs=outputs)
         btn_a.click(lambda: judge("A"), outputs=outputs)
         btn_same.click(lambda: judge("same"), outputs=outputs)
         btn_b.click(lambda: judge("B"), outputs=outputs)
-        result_btn.click(result_html, inputs=proj_dd,
-                         outputs=[result_panel, result_path])
+        def show_results(proj):
+            panel, path = result_html(proj)
+            return panel, path, *button_states(proj)
+        result_btn.click(show_results, inputs=proj_dd,
+                         outputs=[result_panel, result_path,
+                                  ema_btn, ema_cmp_btn])
         def make_ema_only(proj):
             # Generator: stream each stage to the screen instead of
             # leaving a spinner until everything finishes.
             if not proj:
-                yield "", "No project selected"; return
+                yield "", "No project selected", *button_states(None); return
             log = []
-            def show():
-                return "", "\n".join(log)
+            def show(running=False):
+                # While making/generating, both buttons stay locked;
+                # on completion button_states() unlocks Top4 EMA
+                # Compare (primary) if checkpoint+images now exist.
+                if running:
+                    states = (gr.update(interactive=False,
+                                        variant="primary"),
+                              gr.update(interactive=False,
+                                        variant="secondary"))
+                else:
+                    states = button_states(proj)
+                return "", "\n".join(log), *states
             try:
                 wins, matches = tally(proj)
                 if not matches:
-                    yield "", "No judgments yet"; return
+                    yield "", "No judgments yet", *button_states(proj); return
                 ranked = sorted(((k, wins.get(k, 0) / matches[k]) for k in matches
                                  if k != "top4ema"),
                                 key=lambda kv: -kv[1])[:4]
                 log.append(f"[{proj}] averaging top-4 checkpoints: "
                            + ", ".join(k for k, _ in ranked) + " ...")
-                yield show()
+                yield show(running=True)
                 result, detail = make_top4_ema(proj, ranked)
                 log.append(f"top4_ema: {result} detail={detail}")
-                yield show()
                 if result and not str(result).startswith(("skipped", "failed")):
+                    yield show(running=True)
                     log.append(f"[{proj}] generating top4ema images "
                                "(existing candidate images are skipped) ...")
-                    yield show()
+                    yield show(running=True)
                     for line in generate([proj]):
                         log.append(line)
-                        yield show()
+                        yield show(running=True)
                     log.append(f"[{proj}] done. Use 'Top4 EMA Compare' "
                                "for phase-3 judging.")
+                    yield show()
+                else:
                     yield show()
             except Exception:
                 tb = traceback.format_exc()
@@ -1082,7 +1249,8 @@ with gr.Blocks(title="Anima TrainFlow Compare", fill_width=True) as ui:
                 log.append("ERROR (also saved to compare/ema_error.log):\n" + tb)
                 yield show()
         ema_btn.click(make_ema_only, inputs=proj_dd,
-                      outputs=[result_panel, result_path])
+                      outputs=[result_panel, result_path,
+                               ema_btn, ema_cmp_btn])
         ema_cmp_btn.click(lambda proj: start_test(proj, phase3_only=True),
                           inputs=proj_dd, outputs=outputs)
         def refresh_projects(sel, dd):
@@ -1090,11 +1258,14 @@ with gr.Blocks(title="Anima TrainFlow Compare", fill_width=True) as ui:
             names = [v for _, v in ch]
             blind = blind_choices()
             return (gr.update(choices=ch, value=[s for s in (sel or []) if s in names]),
-                    gr.update(choices=blind, value=dd if dd in blind else None))
+                    gr.update(choices=blind, value=dd if dd in blind else None),
+                    *button_states(dd if dd in blind else None))
         refresh_btn.click(refresh_projects, inputs=[proj_check, proj_dd],
-                          outputs=[proj_check, proj_dd])
+                          outputs=[proj_check, proj_dd,
+                                   ema_btn, ema_cmp_btn])
         refresh_btn2.click(refresh_projects, inputs=[proj_check, proj_dd],
-                           outputs=[proj_check, proj_dd])
+                           outputs=[proj_check, proj_dd,
+                                    ema_btn, ema_cmp_btn])
         reset_btn.click(reset_project, inputs=proj_dd, outputs=outputs)
 
 if __name__ == "__main__":

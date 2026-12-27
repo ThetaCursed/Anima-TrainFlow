@@ -51,6 +51,33 @@ Launch: double-click start_compare.bat (opens in browser, port 7861)
    entry, and top4ema checkpoint/images (candidate images are kept;
    results are backed up first).
 
+## About Top4 EMA (and Post-Hoc EMA)
+
+An EMA (exponential moving average) of the weights usually gives a
+smoother, more stable model than any single checkpoint, but keeping
+an EMA during training costs extra memory and must be decided
+before the run starts. Post-Hoc EMA approximates it afterwards: if
+checkpoints were saved regularly during training, averaging those
+saved checkpoints with decaying weights reconstructs an EMA-like
+model from a finished run, with no extra training cost. TrainFlow's
+main app can do this automatically on completion (Post-Hoc EMA);
+Compare's Top4 EMA is the judging-driven variant of the same idea.
+
+Instead of averaging the whole tail of the run, Top4 EMA uses the
+blind-judging results: it takes the checkpoints around the winner
+(within +-10% of the winner step, plus neighbours) and averages
+them weighted by their win rates, with a decay that concentrates
+weight when the peak is sharp and spreads it when several
+checkpoints judged equally well. The idea is that the best region
+of training is usually a broad plateau rather than one magic step,
+so averaging inside that plateau cancels step-to-step noise while
+keeping the likeness the judging selected for.
+
+Top4 EMA is not automatically better than the winner checkpoint.
+That is what phase 3 ("Top4 EMA Compare") is for: judge top4ema
+against the winner and against final, and adopt it only if it
+actually wins. If it loses, keep the winner checkpoint.
+
 ## Result screen
 When judging completes (or via "Show Results"), the result panel
 shows: winner + recommended checkpoint (full path below the panel),
